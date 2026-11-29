@@ -63,18 +63,19 @@ function nemo_make_prime_finite_field(p)
     end
 end
 
-function compute_gb(system, trials=7; kws...)
-    times = []
-    for _ in 1:trials
+function time_trials(operation, trials)
+    operation()
+    times = Vector{Float64}(undef, trials)
+    for i in eachindex(times)
         GC.gc()
-        time = @elapsed groebner(system; kws...)
-        push!(times, time)
+        times[i] = @elapsed operation()
     end
     times
 end
 
+compute_gb(system, trials=7; kws...) = time_trials(() -> groebner(system; kws...), trials)
+
 # Compute Groebner bases over integers modulo a large prime
-compute_gb(Groebner.Examples.katsuran(9, internal_ordering=:degrevlex, k=GF(2^31 - 1)))
 push!(
     suite,
     (
@@ -197,13 +198,20 @@ push!(
     )
 )
 
+let field = nemo_make_prime_finite_field(big(2)^64 - 59)
+    system = Groebner.Examples.katsuran(9, internal_ordering=:degrevlex, k=field)
+    push!(
+        suite,
+        (problem_name="groebner,Nemo,2^64-59,katsura 9", type=:time, result=compute_gb(system, 5))
+    )
+end
+
 function n_variable_set(n; internal_ordering=:degrevlex, k=GF(2^31 - 1))
     R, x = polynomial_ring(k, ["x$i" for i in 1:n], internal_ordering=internal_ordering)
     f = [sum(prod(x[i:(n - kk)], init=1) for i in 1:(kk + 1)) for kk in 0:(n - 1)]
     f
 end
 
-compute_gb(n_variable_set(100, internal_ordering=:degrevlex, k=GF(2^31 - 1)))
 push!(
     suite,
     (
@@ -250,17 +258,22 @@ push!(
 )
 
 function learn_and_apply(system; trials=8)
-    times = []
-    graph, gb = groebner_learn(system)
-    for _ in 1:trials
-        GC.gc()
-        time2 = @elapsed groebner_apply!(graph, system)
-        push!(times, time2)
-    end
-    times
+    graph, _ = groebner_learn(system)
+    time_trials(() -> groebner_apply!(graph, system), trials)
 end
 
 # Learn and apply
+let system = Groebner.Examples.katsuran(10, internal_ordering=:degrevlex, k=GF(2^31 - 1))
+    push!(
+        suite,
+        (
+            problem_name="learn,no-thread,AA,2^31-1,katsura 10",
+            type=:time,
+            result=time_trials(() -> groebner_learn(system; tasks=1), 5)
+        )
+    )
+end
+
 push!(
     suite,
     (
@@ -421,19 +434,11 @@ push!(
 )
 
 function compute_normalforms(system)
-    R = parent(system[1])
     gb = Groebner.groebner(system)
-    times = []
-    trials = 7
-    for _ in 1:trials
-        GC.gc()
-        time = @elapsed begin
-            n1 = normalform(gb, system)
-            n2 = normalform(gb, gb)
-        end
-        push!(times, time)
+    time_trials(7) do
+        normalform(gb, system)
+        normalform(gb, gb)
     end
-    times
 end
 
 # Normal forms

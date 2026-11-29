@@ -18,19 +18,13 @@ function runbench()
     @info "Using $SAMPLES samples"
 
     for i in 1:SAMPLES
-        # Run benchmarks on master
-        @info "Benchmarking Groebner.jl, master, running $dir_master"
-        @time run(
-            `$(Base.julia_cmd()) --startup-file=no --threads=$(nthreads()) --project=$dir_master $dir_master/run_benchmarks.jl $i`,
-            wait=true
-        )
-
-        # Run benchmarks on nightly
-        @info "Benchmarking Groebner.jl, nightly, running $dir_nightly"
-        @time run(
-            `$(Base.julia_cmd()) --startup-file=no --threads=$(nthreads()) --project=$dir_nightly $dir_nightly/run_benchmarks.jl $i`,
-            wait=true
-        )
+        dirs = isodd(i) ? (dir_master, dir_nightly) : (dir_nightly, dir_master)
+        for dir in dirs
+            @info "Benchmarking $dir, sample $i"
+            @time run(
+                `$(Base.julia_cmd()) --startup-file=no --threads=$(nthreads()) --project=$dir $dir/run_benchmarks.jl $i`
+            )
+        end
     end
 end
 
@@ -110,6 +104,13 @@ function clean_data(results)
     results_problems, results_types, results_master, results_nightly
 end
 
+function format_time(samples, center, scale, unit)
+    value = round(center / scale, digits=2)
+    length(samples) == 1 && return "$value $unit"
+    spread = round(median(abs.(samples .- center)) / scale, digits=2)
+    "$value ± $spread $unit"
+end
+
 # Compare results
 function compare()
     results = load_data()
@@ -121,14 +122,11 @@ function compare()
         if results_types[i] == "time"
             master = 1e9 .* master
             nightly = 1e9 .* nightly
-            f, unit = best_unit(maximum(master))
-            m1 = round(mean(master) / f, digits=2)
-            d1 = round(std(master) / f, digits=2)
-            label_master = "$m1 ± $d1 $unit"
-            m2 = round(mean(nightly) / f, digits=2)
-            d2 = round(std(nightly) / f, digits=2)
-            label_nightly = "$m2 ± $d2 $unit"
-            indicator = if mean(master) < 1e9 * IGNORE_SMALL
+            m1, m2 = median(master), median(nightly)
+            f, unit = best_unit(m1)
+            label_master = format_time(master, m1, f, unit)
+            label_nightly = format_time(nightly, m2, f, unit)
+            indicator = if m1 < 1e9 * IGNORE_SMALL
                 0, "insignificant"
             elseif (1 + MAX_DEVIATION) * m1 < m2
                 fail = true
@@ -164,7 +162,7 @@ function post(fail, table)
     comment_header = """
     ## Running times benchmark
 
-    Note, that these numbers may fluctuate on the CI servers, so take them with a grain of salt.
+    Timings show the median ± median absolute deviation when multiple samples are available.
 
     """
     io = IOBuffer()
