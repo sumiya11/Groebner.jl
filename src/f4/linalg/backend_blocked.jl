@@ -269,7 +269,7 @@ function linalg_randomized_reduce_matrix_lower_part_blocked!(
     mi = _MI(UInt64(p))
     pivots, row_idx_to_coeffs = linalg_prepare_matrix_pivots!(matrix)
     resize!(matrix.some_coeffs, nlow)
-    rowsperblock = min(nlow, _BLK_GROUP)
+    rowsperblock = _BLK_GROUP
     nblocks = cld(nlow, rowsperblock)
 
     buf = _blk_buffers(basis, ncols)
