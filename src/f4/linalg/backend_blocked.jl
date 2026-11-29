@@ -147,7 +147,7 @@ function _blk_pivot!(A, T, cand, vals, l, i, matrix, pivots, mi, p, p2, ::Type{C
     inv = invmod(vals[1], p)
     cf = Vector{C}(undef, length(vals))
     @inbounds for k in eachindex(vals)
-        cf[k] = C(rem(vals[k] * inv, p))
+        cf[k] = C(_blk_rem(vals[k] * inv, mi))
     end
     lead = Int(sup[1])
     matrix.some_coeffs[i] = cf
