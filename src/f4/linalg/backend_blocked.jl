@@ -1,42 +1,6 @@
 # Reduction of the lower rows B at a time: the accumulators of the B rows are
 # interleaved, A[(c - 1) * B + l] holds column c of lane l, in [0, p^2).
 
-# a[0..B) -= m[0..B) * x, kept in [0, p^2): one vector update, products 32 x 32 -> 64
-@generated function _blk_vupd!(
-    pa::Ptr{Int64},
-    m::NTuple{B, VecElement{UInt32}},
-    x::UInt32,
-    p2::Int64
-) where {B}
-    ir = """
-    %a = load <$B x i64>, ptr %0, align 8
-    %mz = zext <$B x i32> %1 to <$B x i64>
-    %xz = zext i32 %2 to i64
-    %xi = insertelement <$B x i64> poison, i64 %xz, i32 0
-    %xs = shufflevector <$B x i64> %xi, <$B x i64> poison, <$B x i32> zeroinitializer
-    %pr = mul <$B x i64> %mz, %xs
-    %t = sub <$B x i64> %a, %pr
-    %n = icmp slt <$B x i64> %t, zeroinitializer
-    %qi = insertelement <$B x i64> poison, i64 %3, i32 0
-    %qs = shufflevector <$B x i64> %qi, <$B x i64> poison, <$B x i32> zeroinitializer
-    %ad = select <$B x i1> %n, <$B x i64> %qs, <$B x i64> zeroinitializer
-    %r = add <$B x i64> %t, %ad
-    store <$B x i64> %r, ptr %0, align 8
-    ret void
-    """
-    quote
-        Base.llvmcall(
-            $ir,
-            Cvoid,
-            Tuple{Ptr{Int64}, NTuple{B, VecElement{UInt32}}, UInt32, Int64},
-            pa,
-            m,
-            x,
-            p2
-        )
-    end
-end
-
 # a[idx[k]][1..B] -= m[1..B] * c[k], kept in [0, p^2)
 @inline function _blk_axpy!(
     A::Vector{Int64},
@@ -46,14 +10,17 @@ end
     m::NTuple{B, UInt32},
     p2::Int64
 ) where {I, C, B}
-    mv = ntuple(l -> VecElement(m[l]), Val(B))
+    wide = Int64.(m)
     n = length(idx)
     GC.@preserve A T idx c begin
-        pa, pt, pi, pc = pointer(A), pointer(T), pointer(idx), pointer(c)
+        columns = Ptr{NTuple{B, Int64}}(pointer(A))
+        pt, pi, pc = pointer(T), pointer(idx), pointer(c)
         for k in 1:n
             j = Int(unsafe_load(pi, k))
             unsafe_store!(pt, 0x01, j)
-            _blk_vupd!(pa + 8 * (j - 1) * B, mv, unsafe_load(pc, k) % UInt32, p2)
+            x = unsafe_load(pc, k) % UInt32
+            t = unsafe_load(columns, j) .- wide .* Int64(x)
+            unsafe_store!(columns, t .+ ifelse.(t .< 0, p2, Int64(0)), j)
         end
     end
     nothing
@@ -195,9 +162,8 @@ function _blk_pivot!(A, T, cand, vals, l, i, matrix, pivots, mi, p, p2, ::Type{C
 end
 
 # Lower part of the matrix reduced by blocks of B rows. learn: records the useful reducers and
-# the rows not reduced to zero, as linalg_learn_reduce_matrix_lower_part!. apply: false as soon
-# as a row reduces to zero, as linalg_apply_reduce_matrix_lower_part!. Without a trace (the
-# classic F4): rows reduced to zero allowed, nothing recorded, the buffers kept with the basis.
+# the rows not reduced to zero. apply: returns false as soon as a row reduces to zero. 
+# Without a trace: rows reduced to zero allowed, nothing is recorded.
 function linalg_reduce_matrix_lower_part_blocked!(
     trace::Union{Trace, Nothing},
     matrix::MacaulayMatrix{C},
@@ -281,12 +247,8 @@ function linalg_reduce_matrix_lower_part_blocked!(
     true
 end
 
-# domain of the 32 x 32 -> 64 kernels: one prime p < 2^31, coefficients UInt32; the vector
-# kernel is written with opaque pointers (LLVM 16, Julia 1.11 and later)
-_fast_arith(a) =
-    VERSION >= v"1.11" &&
-    a isa AbstractArithmeticZp{UInt64, UInt32} &&
-    divisor(a) < (UInt64(1) << 31)
+# domain of the 32 x 32 -> 64 kernels: one prime p < 2^31, coefficients UInt32
+_fast_arith(a) = a isa AbstractArithmeticZp{UInt64, UInt32} && divisor(a) < (UInt64(1) << 31)
 
 # The randomized reduction of the lower part (linalg_randomized_reduce_matrix_lower_part!), B
 # random combinations of the rows of a group at a time: loaded and reduced by the pivots
