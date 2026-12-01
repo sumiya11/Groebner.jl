@@ -431,7 +431,7 @@ end
     end
 
     if _fast_arith(params.arithmetic) &&
-       length(trace.output_nonredundant_indices) < nup &&
+       length(trace.output_nonredundant_indices) < matrix.nrows_filled_upper &&
        first.(matrix.upper_rows) == trace.matrix_nonzeroed_rows[end]
         return f4_autoreduce_outputs!(trace, basis, matrix, hashtable, symbol_ht, params.arithmetic)
     end
