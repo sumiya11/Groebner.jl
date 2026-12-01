@@ -29,6 +29,7 @@ mutable struct Trace{C1 <: Coeff, C2 <: Coeff, M <: Monom, Ord1, Ord2}
     matrix_pivot_signatures::Vector{UInt64}
     matrix_pivot_indices::Vector{Vector{Int}}
     matrix_is_columns_cached::Bool
+    replay::Union{Nothing, ReplayCache{M, Ord1}}
 
     critical_pair_sequence::Vector{Tuple{UInt64, Int}}
 
@@ -83,6 +84,7 @@ function trace_initialize(
         Vector{UInt64}(),
         Vector{Vector{Int}}(),
         false,
+        nothing,
         Vector{Tuple{UInt64, Int}}(),
         Vector{Int}(),
         Vector{Int}(),
@@ -142,6 +144,7 @@ function trace_copy(
         trace.matrix_pivot_signatures,
         trace.matrix_pivot_indices,
         trace.matrix_is_columns_cached,
+        nothing,
         trace.critical_pair_sequence,
         trace.output_nonredundant_indices,
         trace.nonredundant_indices_before_reduce,

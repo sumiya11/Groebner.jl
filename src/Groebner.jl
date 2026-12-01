@@ -134,6 +134,7 @@ include("input_output/AbstractAlgebra.jl")
 #= generic f4 =#
 include("f4/hashtable.jl")
 include("f4/basis.jl")
+include("f4/replay.jl")
 include("f4/trace.jl")
 include("f4/matrix.jl")
 

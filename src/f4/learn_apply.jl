@@ -252,7 +252,8 @@ end
     symbol_ht::MonomialHashtable,
     f4_iteration::Int,
     cache_column_order::Bool,
-    params::AlgorithmParameters
+    params::AlgorithmParameters,
+    recording
 )
     # We bypass the sorting of the matrix columns when apply is used the second
     # time
@@ -268,8 +269,10 @@ end
         matrix_fill_column_to_monom_map!(matrix, symbol_ht)
     end
 
+    capture = isnothing(recording) ? nothing : _replay_capture_start(matrix)
     flag = linalg_main!(matrix, basis, params, trace, linalg=LinearAlgebra(:apply, :sparse))
     !flag && return (false, false)
+    isnothing(recording) || _replay_capture_end!(recording, capture, matrix)
 
     matrix_convert_rows_to_basis_elements!(matrix, basis, ht, symbol_ht, params)
 
@@ -367,67 +370,26 @@ end
     basis::Basis,
     matrix::MacaulayMatrix,
     hashtable::MonomialHashtable{M},
-    symbol_ht::MonomialHashtable{M},
     f4_iteration::Int,
     cache_column_order::Bool,
-    params::AlgorithmParameters
+    params::AlgorithmParameters,
+    replay,
+    recording
 ) where {M}
-    lowrows, _ = trace.matrix_lower_rows[end]
-    uprows, upmults = trace.matrix_upper_rows[end]
-    nlow = length(lowrows)
-    nup = length(uprows)
-
-    resize!(matrix.upper_rows, nup)
-    resize!(matrix.lower_rows, nlow)
-    resize!(matrix.lower_to_coeffs, nlow)
-    resize!(matrix.upper_to_coeffs, nup)
-
-    matrix.ncols_left = 0
-    matrix.ncols_right = 0
-    matrix.nrows_filled_upper = nup
-    matrix.nrows_filled_lower = nlow
-
-    etmp = monom_construct_const(M, hashtable.nvars)
-    # etmp is now set to zero, and has zero hash
-
-    hashtable_resize_if_needed!(symbol_ht, nlow + nup + 2)
-
-    # needed for correct column count in symbol hashtable
-    matrix.ncols_left = matrix.nrows_filled_upper
-
-    @inbounds for i in 1:nup
-        mult_idx = upmults[i]
-        poly_idx = uprows[i]
-
-        h = hashtable.hashvals[mult_idx]
-        etmp = hashtable.monoms[mult_idx]
-        rpoly = basis.monoms[poly_idx]
-
-        # vidx = hashtable_insert!(symbol_ht, etmp)
-        matrix.upper_rows[i] =
-            matrix_polynomial_multiple_to_row!(matrix, symbol_ht, hashtable, h, etmp, rpoly)
-
-        matrix.upper_to_coeffs[i] = poly_idx
-    end
-
-    # set all pivots to unknown
-    @inbounds for i in (symbol_ht.offset):(symbol_ht.load)
-        symbol_ht.labels[i] = UNKNOWN_PIVOT_COLUMN
-    end
-
-    matrix.nrows_filled_lower = nlow
-    matrix.nrows_filled_upper = nup
-
-    if cache_column_order
-        if length(trace.matrix_sorted_columns) >= f4_iteration
-            matrix.column_to_monom = trace.matrix_sorted_columns[f4_iteration]
-            matrix_fill_column_to_monom_map!(trace, matrix, symbol_ht)
-        else
-            matrix_fill_column_to_monom_map!(matrix, symbol_ht)
-            push!(trace.matrix_sorted_columns, matrix.column_to_monom)
-        end
+    if isnothing(replay)
+        symbol_ht = hashtable_initialize_secondary(hashtable)
+        f4_assemble_final_matrix!(
+            trace,
+            basis,
+            matrix,
+            hashtable,
+            symbol_ht,
+            f4_iteration,
+            cache_column_order
+        )
+        isnothing(recording) || _replay_capture_final!(recording, matrix, symbol_ht)
     else
-        matrix_fill_column_to_monom_map!(matrix, symbol_ht)
+        symbol_ht = _replay_restore_final!(replay, trace, matrix)
     end
 
     flag = linalg_autoreduce!(matrix, basis, params, linalg=LinearAlgebra(:apply, :sparse))
@@ -489,15 +451,25 @@ end
 
     basis_make_monic!(basis, params.arithmetic, params.changematrix)
 
-    symbol_ht = hashtable_initialize_secondary(hashtable)
     matrix = matrix_initialize(ring, eltype(eltype(basis.coeffs)))
 
     basis_update!(basis, hashtable)
 
     cache_column_order = true
+    cache_matrices = _fast_arith(params.arithmetic)
+    replay = cache_matrices ? trace.replay : nothing
+    recording = cache_matrices && isnothing(replay) ? ReplayCache(hashtable) : nothing
+    symbol_ht = isnothing(replay) ? hashtable_initialize_secondary(hashtable) : nothing
 
     while iters < iters_total
         iters += 1
+
+        if !isnothing(replay)
+            _replay_iteration!(replay.steps[iters], trace, iters, basis, matrix, params) ||
+                return false
+            basis_update!(basis, hashtable)
+            continue
+        end
 
         f4_symbolic_preprocessing!(trace, iters, basis, matrix, hashtable, symbol_ht)
 
@@ -509,7 +481,8 @@ end
             symbol_ht,
             iters,
             cache_column_order,
-            params
+            params,
+            recording
         )
         !flag && return false
         cache_column_order = new_cache_column_order && cache_column_order
@@ -520,25 +493,96 @@ end
     end
 
     if params.reduced
-        symbol_ht = hashtable_initialize_secondary(hashtable)
         flag = f4_autoreduce_apply!(
             trace,
             basis,
             matrix,
             hashtable,
-            symbol_ht,
             iters_total + 1,
             cache_column_order,
-            params
+            params,
+            replay,
+            recording
         )
         !flag && return false
     end
 
     f4_standardize_basis_in_apply!(ring, trace, params.arithmetic)
 
+    isnothing(recording) || (trace.replay = recording)
     trace.napply += 1
 
     @invariant basis_well_formed(ring, trace.gb_basis, hashtable)
 
     true
+end
+
+@timeit _TIMER function f4_assemble_final_matrix!(
+    trace::Trace,
+    basis::Basis,
+    matrix::MacaulayMatrix,
+    hashtable::MonomialHashtable{M},
+    symbol_ht::MonomialHashtable{M},
+    f4_iteration::Int,
+    cache_column_order::Bool
+) where {M}
+    lowrows, _ = trace.matrix_lower_rows[end]
+    uprows, upmults = trace.matrix_upper_rows[end]
+    nlow = length(lowrows)
+    nup = length(uprows)
+
+    resize!(matrix.upper_rows, nup)
+    resize!(matrix.lower_rows, nlow)
+    resize!(matrix.lower_to_coeffs, nlow)
+    resize!(matrix.upper_to_coeffs, nup)
+
+    matrix.ncols_left = 0
+    matrix.ncols_right = 0
+    matrix.nrows_filled_upper = nup
+    matrix.nrows_filled_lower = nlow
+
+    etmp = monom_construct_const(M, hashtable.nvars)
+    # etmp is now set to zero, and has zero hash
+
+    hashtable_resize_if_needed!(symbol_ht, nlow + nup + 2)
+
+    # needed for correct column count in symbol hashtable
+    matrix.ncols_left = matrix.nrows_filled_upper
+
+    @inbounds for i in 1:nup
+        mult_idx = upmults[i]
+        poly_idx = uprows[i]
+
+        h = hashtable.hashvals[mult_idx]
+        etmp = hashtable.monoms[mult_idx]
+        rpoly = basis.monoms[poly_idx]
+
+        # vidx = hashtable_insert!(symbol_ht, etmp)
+        matrix.upper_rows[i] =
+            matrix_polynomial_multiple_to_row!(matrix, symbol_ht, hashtable, h, etmp, rpoly)
+
+        matrix.upper_to_coeffs[i] = poly_idx
+    end
+
+    # set all pivots to unknown
+    @inbounds for i in (symbol_ht.offset):(symbol_ht.load)
+        symbol_ht.labels[i] = UNKNOWN_PIVOT_COLUMN
+    end
+
+    matrix.nrows_filled_lower = nlow
+    matrix.nrows_filled_upper = nup
+
+    if cache_column_order
+        if length(trace.matrix_sorted_columns) >= f4_iteration
+            matrix.column_to_monom = trace.matrix_sorted_columns[f4_iteration]
+            matrix_fill_column_to_monom_map!(trace, matrix, symbol_ht)
+        else
+            matrix_fill_column_to_monom_map!(matrix, symbol_ht)
+            push!(trace.matrix_sorted_columns, matrix.column_to_monom)
+        end
+    else
+        matrix_fill_column_to_monom_map!(matrix, symbol_ht)
+    end
+
+    nothing
 end
