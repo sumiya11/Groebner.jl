@@ -430,6 +430,11 @@ end
         matrix_fill_column_to_monom_map!(matrix, symbol_ht)
     end
 
+    if _fast_arith(params.arithmetic) &&
+       length(trace.output_nonredundant_indices) < nup &&
+       first.(matrix.upper_rows) == trace.matrix_nonzeroed_rows[end]
+        return f4_autoreduce_outputs!(trace, basis, matrix, hashtable, symbol_ht, params.arithmetic)
+    end
     flag = linalg_autoreduce!(matrix, basis, params, linalg=LinearAlgebra(:apply, :sparse))
     !flag && return false
 
@@ -459,6 +464,36 @@ end
         basis.divmasks[i] = hashtable.divmasks[basis.monoms[basis.nonredundant_indices[i]][1]]
     end
     basis.n_nonredundant = length(output_nonredundant)
+    true
+end
+
+function f4_autoreduce_outputs!(trace, basis, matrix, ht, symbol_ht, arithmetic)
+    outputs = trace.output_nonredundant_indices
+    rows = outputs .- basis.n_processed
+    # Learn records the upper rows in increasing pivot-column order and selects
+    # outputs in reverse order. Thus every new lower pivot is already reduced
+    # against all pivots to its right, including earlier lanes in its block.
+    matrix.lower_rows = matrix.upper_rows[rows]
+    matrix.lower_to_coeffs = matrix.upper_to_coeffs[rows]
+    deleteat!(matrix.upper_rows, Iterators.reverse(rows))
+    deleteat!(matrix.upper_to_coeffs, Iterators.reverse(rows))
+    matrix.nrows_filled_lower = length(rows)
+    matrix.nrows_filled_upper = length(matrix.upper_rows)
+    flag = linalg_reduce_matrix_lower_part_blocked!(trace, matrix, basis, arithmetic, false)
+    !flag && return false
+
+    basis_resize_if_needed!(basis, length(trace.matrix_nonzeroed_rows[end]))
+    for (i, k) in pairs(trace.output_sort_indices)
+        lead = matrix.lower_rows[k][1]
+        support = matrix.pivots[lead]
+        expected = trace.gb_basis.monoms[i]
+        length(support) == length(expected) || return false
+        for j in eachindex(support)
+            monom = symbol_ht.monoms[matrix.column_to_monom[support[j]]]
+            monom_is_equal(monom, ht.monoms[expected[j]]) || return false
+        end
+        basis.coeffs[outputs[k]] = matrix.some_coeffs[k]
+    end
     true
 end
 
