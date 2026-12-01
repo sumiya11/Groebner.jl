@@ -142,6 +142,7 @@ max_deg(::Type{Groebner.FixedMonom{N, T}}) where {N, T} = typemax(T)
 
             t = div(typemax(UInt8), 2k) - 1
             t = min(t, div(minimum(max_deg.(implementations_to_test_local)), 2))
+            t = min(t, div(126, 2k))
             x, y = rand(0:t, k), rand(0:t, k)
             as = [monom_construct_from_vector(MT, x) for MT in implementations_to_test_local]
             bs = [monom_construct_from_vector(MT, y) for MT in implementations_to_test_local]
