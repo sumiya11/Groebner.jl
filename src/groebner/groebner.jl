@@ -316,7 +316,8 @@ function _groebner_learn_and_apply(
         bits=31,
         block=composite,
         threads=tasks,
-        turn=n -> max(round(Int, n * params.batch_scaling), 1)
+        turn=n -> max(round(Int, n * params.batch_scaling), 1),
+        integers=_INTEGERS[]
     )
     r === nothing && throw("Cannot find a lucky prime. Groebner.jl gives up.")
     trace, _, ht = learnt[]

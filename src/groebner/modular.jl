@@ -256,6 +256,10 @@ function modular_lift_reset!(state::ModularState)
     nothing
 end
 
+# Where on, the basis over Q (learn and apply) is returned as integers over one denominator
+# per element, the element times it (RationalReconstruction's integers mode, as grobx does)
+const _INTEGERS = Ref(false)
+
 # Lifts the coefficients of the basis from its images modulo the primes used but the
 # last, a coefficient being kept only where it reduces to its image modulo the last.
 # Each polynomial keeps the chain of the denominators found; MQRR (Monagan 2004)
