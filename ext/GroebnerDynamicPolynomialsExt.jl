@@ -60,11 +60,13 @@ function dp_ordering_sym2typed(ord::Symbol)
 end
 
 function dp_ord_to_symbol(ord)
-    if ord === MultivariatePolynomials.LexOrder
+    # DynamicPolynomials 0.6 returns an ordering type and 0.7 returns an instance.
+    ord_type = ord isa Type ? ord : typeof(ord)
+    if ord_type === MultivariatePolynomials.LexOrder
         :lex
-    elseif ord === MultivariatePolynomials.Graded{MultivariatePolynomials.LexOrder}
+    elseif ord_type === MultivariatePolynomials.Graded{MultivariatePolynomials.LexOrder}
         :deglex
-    elseif ord === MultivariatePolynomials.Graded{
+    elseif ord_type === MultivariatePolynomials.Graded{
         MultivariatePolynomials.Reverse{MultivariatePolynomials.InverseLexOrder}
     }
         :degrevlex
