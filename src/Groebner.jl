@@ -63,6 +63,7 @@ import Nemo
 using Printf
 
 import Primes
+import RationalReconstruction
 import Primes: nextprime
 
 import Random
@@ -147,6 +148,7 @@ include("f4/linalg/backend_randomized_threaded.jl")
 include("f4/linalg/backend_learn_apply.jl")
 include("f4/linalg/backend_learn_apply_threaded.jl")
 include("f4/linalg/backend_blocked.jl")
+include("f4/replay.jl")
 
 include("f4/sort.jl")
 include("f4/f4.jl")

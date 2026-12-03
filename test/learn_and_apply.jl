@@ -1,5 +1,20 @@
 using Test, Random, AbstractAlgebra, Primes, Groebner
 
+@testset "final autoreduction with auxiliary pivots" begin
+    _, vars = polynomial_ring(GF(268435399), ["x$i" for i in 1:12], internal_ordering=:degrevlex)
+    y, z, w = vars[10:12]
+    rows = [x^2 + x * y + x * z + x * w for x in vars[1:9]]
+    for i in 1:8
+        rows[i] += vars[i + 1]^2 # depend on the next output pivot, including across blocks
+    end
+    input = [rows; y + z + 2w]
+    trace, gb = Groebner.groebner_learn(input)
+    @test Groebner.groebner_apply!(trace, input) == (true, gb)
+    # Cancelling x*y now leaves x*z instead of x*w in each output.
+    @test !first(Groebner.groebner_apply!(trace, [rows; y + 2z + w]))
+    @test Groebner.groebner_apply!(trace, input) == (true, gb)
+end
+
 @testset "learn & apply, same field" begin
     K = AbstractAlgebra.GF(Int64(2)^31 - 1)
     R, (x, y) = polynomial_ring(K, ["x", "y"]; internal_ordering=:degrevlex)

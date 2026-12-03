@@ -268,8 +268,10 @@ end
         matrix_fill_column_to_monom_map!(matrix, symbol_ht)
     end
 
+    cap = _replay_capture_start(trace, matrix, params.arithmetic)
     flag = linalg_main!(matrix, basis, params, trace, linalg=LinearAlgebra(:apply, :sparse))
     !flag && return (false, false)
+    cap === nothing || _replay_capture_end!(trace, cap, matrix)
 
     matrix_convert_rows_to_basis_elements!(matrix, basis, ht, symbol_ht, params)
 
@@ -430,8 +432,17 @@ end
         matrix_fill_column_to_monom_map!(matrix, symbol_ht)
     end
 
+    # the first apply records the autoreduction for the next ones; without a record, only the
+    # output rows are reduced
+    acap = _replay_capture_start(trace, matrix, params.arithmetic)
+    if acap === nothing && _fast_arith(params.arithmetic) &&
+       length(trace.output_nonredundant_indices) < matrix.nrows_filled_upper &&
+       first.(matrix.upper_rows) == trace.matrix_nonzeroed_rows[end]
+        return f4_autoreduce_outputs!(trace, basis, matrix, hashtable, symbol_ht, params.arithmetic)
+    end
     flag = linalg_autoreduce!(matrix, basis, params, linalg=LinearAlgebra(:apply, :sparse))
     !flag && return false
+    acap === nothing || _replay_capture_auto!(trace, acap, matrix, basis.n_processed)
 
     matrix_convert_rows_to_basis_elements!(matrix, basis, hashtable, symbol_ht, params)
 
@@ -459,6 +470,36 @@ end
         basis.divmasks[i] = hashtable.divmasks[basis.monoms[basis.nonredundant_indices[i]][1]]
     end
     basis.n_nonredundant = length(output_nonredundant)
+    true
+end
+
+function f4_autoreduce_outputs!(trace, basis, matrix, ht, symbol_ht, arithmetic)
+    outputs = trace.output_nonredundant_indices
+    rows = outputs .- basis.n_processed
+    # Learn records the upper rows in increasing pivot-column order and selects
+    # outputs in reverse order. Thus every new lower pivot is already reduced
+    # against all pivots to its right, including earlier lanes in its block.
+    matrix.lower_rows = matrix.upper_rows[rows]
+    matrix.lower_to_coeffs = matrix.upper_to_coeffs[rows]
+    deleteat!(matrix.upper_rows, Iterators.reverse(rows))
+    deleteat!(matrix.upper_to_coeffs, Iterators.reverse(rows))
+    matrix.nrows_filled_lower = length(rows)
+    matrix.nrows_filled_upper = length(matrix.upper_rows)
+    flag = linalg_reduce_matrix_lower_part_blocked!(trace, matrix, basis, arithmetic, false)
+    !flag && return false
+
+    basis_resize_if_needed!(basis, length(trace.matrix_nonzeroed_rows[end]))
+    for (i, k) in pairs(trace.output_sort_indices)
+        lead = matrix.lower_rows[k][1]
+        support = matrix.pivots[lead]
+        expected = trace.gb_basis.monoms[i]
+        length(support) == length(expected) || return false
+        for j in eachindex(support)
+            monom = symbol_ht.monoms[matrix.column_to_monom[support[j]]]
+            monom_is_equal(monom, ht.monoms[expected[j]]) || return false
+        end
+        basis.coeffs[outputs[k]] = matrix.some_coeffs[k]
+    end
     true
 end
 
@@ -496,8 +537,15 @@ end
 
     cache_column_order = true
 
+    rep = _replay_get(trace, iters_total, params.arithmetic)
     while iters < iters_total
         iters += 1
+
+        if rep !== nothing
+            _replay_iteration!(rep[iters], trace, basis, matrix, params) || return false
+            basis_update!(basis, hashtable)
+            continue
+        end
 
         f4_symbolic_preprocessing!(trace, iters, basis, matrix, hashtable, symbol_ht)
 
@@ -519,7 +567,10 @@ end
         hashtable_reinitialize!(symbol_ht)
     end
 
-    if params.reduced
+    ra = rep === nothing ? nothing : _replay_auto(trace)
+    if params.reduced && ra !== nothing
+        _replay_autoreduce!(ra, trace, basis, params) || return false
+    elseif params.reduced
         symbol_ht = hashtable_initialize_secondary(hashtable)
         flag = f4_autoreduce_apply!(
             trace,
@@ -535,6 +586,7 @@ end
     end
 
     f4_standardize_basis_in_apply!(ring, trace, params.arithmetic)
+    _replay_mark_done!(trace)
 
     trace.napply += 1
 

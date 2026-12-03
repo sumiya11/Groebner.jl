@@ -180,6 +180,14 @@ function linalg_reduce_matrix_lower_part_blocked!(
     mi = _MI(UInt64(p))
     pivots, row_idx_to_coeffs = linalg_prepare_matrix_pivots!(matrix)
     resize!(matrix.some_coeffs, nlow)
+    # Final interreduction keeps every column in the right block. Seed its
+    # auxiliary pivots after the coefficient slots reserved for the lower rows.
+    if iszero(nleft)
+        for i in 1:(matrix.nrows_filled_upper)
+            push!(matrix.some_coeffs, basis.coeffs[matrix.upper_to_coeffs[i]])
+            matrix.lower_to_coeffs[matrix.upper_rows[i][1]] = length(matrix.some_coeffs)
+        end
+    end
 
     rec = learn && trace !== nothing
     buf = _blk_buffers(trace === nothing ? basis : trace, ncols)

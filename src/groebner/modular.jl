@@ -25,6 +25,11 @@ mutable struct ModularState{T1 <: CoeffZZ, T2 <: CoeffQQ, T3}
     changematrix_coeffs_zz::Vector{Vector{Vector{T1}}}
     changematrix_coeffs_qq::Vector{Vector{Vector{T2}}}
 
+    # The lift of the basis by RationalReconstruction.jl: per polynomial, the chain
+    # of the denominators found and the last coefficient still open
+    lift_chains::RationalReconstruction.Chains
+    lift_open::Vector{Int}
+
     function ModularState{T1, T2, T3}(
         coeffs_zz::Vector{Vector{T1}}
     ) where {T1 <: CoeffZZ, T2 <: CoeffQQ, T3 <: CoeffZp}
@@ -40,7 +45,9 @@ mutable struct ModularState{T1 <: CoeffZZ, T2 <: CoeffQQ, T3}
             Vector{BitVector}(),
             Vector{Vector{Vector{Vector{T3}}}}(),
             Vector{Vector{Vector{T1}}}(),
-            Vector{Vector{Vector{T2}}}()
+            Vector{Vector{Vector{T2}}}(),
+            RationalReconstruction.Chains(0),
+            Int[]
         )
     end
 end
@@ -236,8 +243,44 @@ function modular_prepare!(state::ModularState)
         state.crt_mask[i] = falses(length(gb_coeffs[i]))
         state.ratrec_mask[i] = falses(length(gb_coeffs[i]))
     end
+    modular_lift_reset!(state)
 
     nothing
+end
+
+# Forgets the coefficients lifted so far.
+function modular_lift_reset!(state::ModularState)
+    gb_coeffs = state.gb_coeffs_ff_all[1]
+    state.lift_chains = RationalReconstruction.Chains(length(gb_coeffs))
+    state.lift_open = [length(c) for c in gb_coeffs]
+    nothing
+end
+
+# Where on, the basis over Q (learn and apply) is returned as integers over one denominator
+# per element, the element times it (RationalReconstruction's integers mode, as grobx does)
+const _INTEGERS = Ref(false)
+
+# Lifts the coefficients of the basis from its images modulo the primes used but the
+# last, a coefficient being kept only where it reduces to its image modulo the last.
+# Each polynomial keeps the chain of the denominators found; MQRR (Monagan 2004)
+# reconstructs a coefficient over the chain. Returns whether every coefficient is lifted.
+@timeit _TIMER function modular_lift_basis!(state::ModularState, tasks::Int)
+    w = length(state.used_primes)
+    w < 2 && return false
+    prime = state.used_primes[w]
+    witness = state.gb_coeffs_ff_all[w]
+    moduli = view(state.used_primes, 1:(w - 1))
+    state.modulo = prod(BigInt, moduli)
+    RationalReconstruction.crt_and_ratrec!(
+        state.gb_coeffs_qq,
+        state.gb_coeffs_zz,
+        view(state.gb_coeffs_ff_all, 1:(w - 1)),
+        moduli,
+        state.lift_open,
+        state.lift_chains,
+        (i, j, c) -> RationalReconstruction.fits(c, witness[i][j], prime);
+        ntasks=tasks
+    )
 end
 
 ###
@@ -377,10 +420,11 @@ end
     basis_zz::Basis,
     basis_ff::Basis,
     hashtable::MonomialHashtable,
-    params::AlgorithmParameters
+    params::AlgorithmParameters;
+    heuristic::Bool=params.heuristic_check
 )
     # First we check the size of the coefficients with a heuristic
-    if params.heuristic_check
+    if heuristic
         if !modular_lift_heuristic_check(state.gb_coeffs_qq, state.modulo)
             return false
         end
