@@ -252,11 +252,15 @@ function _groebner_learn_and_apply(
     pristine = deepcopy((pairset, hashtable))
     learnt = Ref{Any}(nothing)
     shape = Ref{Any}(nothing)
+    last_rejected = Ref{Union{Nothing, Vector{Vector{C}}}}(nothing)
+    relearn = Threads.Atomic{Bool}(false)
     failed = (nothing, nothing)
     CN = CompositeNumber{composite, Int32}
 
     function learn(p)
         modular_accept_prime(state, p) || return nothing
+        last_rejected[] = nothing
+        relearn[] = false
         ps, ht = deepcopy(pristine)
         ring_ff, basis_ff = _reduce_mod_p_maybe_u32(ring, basis_zz, p, u32)
         params_zp = _param_mod_p_maybe_u32(params, p, u32)
@@ -269,6 +273,7 @@ function _groebner_learn_and_apply(
     end
 
     function apply(tr, ps)
+        relearn[] && return fill(failed, length(ps))
         if u32
             p = ps[1]
             modular_accept_prime(state, p) || return [nothing]
@@ -297,7 +302,7 @@ function _groebner_learn_and_apply(
     function check(qq, p)
         trace, ring_ff, ht = learnt[]
         state.gb_coeffs_qq = qq
-        modular_lift_check!(
+        valid = modular_lift_check!(
             state,
             ring_ff,
             basis,
@@ -307,6 +312,15 @@ function _groebner_learn_and_apply(
             params,
             heuristic=false
         )
+        valid && return true
+        # A rank drop at the learn prime can make every apply reproduce the
+        # same incomplete basis. Failed images tell lift to learn a new trace.
+        if last_rejected[] == qq
+            relearn[] = true
+        else
+            last_rejected[] = deepcopy(qq)
+        end
+        false
     end
 
     r = RationalReconstruction.lift(
