@@ -208,34 +208,29 @@ end
 ###
 # Learn & Apply strategy
 
-# internal function for multi-threading
-function _process_chunk(
-    chunk::Vector{Int},
-    ring::PolyRing,
-    basis_zz::Basis,
-    composite::Int,
-    trace::Trace,
-    primes::Vector{Int32},
-    params::AlgorithmParameters,
-    gb_coeffs::Vector{Tuple{Int32, Vector{Vector{Int32}}}}
-)
-    for i in 1:length(chunk)
-        primes_x = ntuple(k -> primes[(i - 1) * composite + k], composite)
-        ring_zp_x, basis_zp_x = modular_reduce_mod_p_in_batch!(ring, basis_zz, primes_x)
-        params_zp = param_mod_p(
-            params,               # can be mutated later
-            CompositeNumber{composite, Int32}(primes_x),
-            using_wide_type_for_coeffs=false
-        )
-        trace.buf_basis = basis_zp_x
-        trace.ring = ring_zp_x
-        flag = f4_apply!(trace, params_zp)
-        !flag && return
-        gb_coeffs_unpacked = ir_unpack_composite_coefficients(trace.gb_basis.coeffs)
-        append!(gb_coeffs, collect(zip(primes_x, gb_coeffs_unpacked)))
-    end
-    return
+# The input modulo the prime p < 2^31, with UInt32 coefficients where u32.
+function _reduce_mod_p_maybe_u32(ring, basis_zz, p, u32::Bool)
+    ring_ff, basis_ff = modular_reduce_mod_p!(ring, basis_zz, p, deepcopy=true)
+    u32 || return ring_ff, basis_ff
+    ring_ff, basis_deep_copy_with_new_coeffs(basis_ff, [UInt32.(c) for c in basis_ff.coeffs])
 end
+
+# x mod p for p < 2^64, x of any sign (GMP's mpz_fdiv_ui)
+_fdiv_ui(x::BigInt, p::UInt64) = ccall((:__gmpz_fdiv_ui, Base.GMP.libgmp), Culong, (Ref{BigInt}, Culong), x, p)
+
+# The coefficients of the input modulo p written into the buffer of the trace, in UInt32.
+function _reduce_input_in_place!(trace, basis_zz, p::UInt64)
+    @inbounds for i in 1:(trace.input_basis.n_filled)
+        src, dst = basis_zz.coeffs[i], trace.buf_basis.coeffs[i]
+        for j in eachindex(src)
+            dst[j] = UInt32(_fdiv_ui(src[j], p))
+        end
+    end
+    nothing
+end
+
+_param_mod_p_maybe_u32(params, p, u32::Bool) =
+    u32 ? param_mod_p(params, UInt32(p), using_wide_type_for_coeffs=false) : param_mod_p(params, p)
 
 function _groebner_learn_and_apply(
     ring::PolyRing,
@@ -243,147 +238,108 @@ function _groebner_learn_and_apply(
     coeffs::Vector{Vector{C}},
     params::AlgorithmParameters
 ) where {M <: Monom, C <: CoeffQQ}
-    # Guess lucky prime
+    # The multi-modular loop of RationalReconstruction.jl: a learn at a prime, applies at the
+    # next ones (a prime at a time in UInt32 with composite = 1, else by blocks of composite
+    # numbers), on `tasks` copies of the trace, the next turn computed while the current one
+    # is lifted. An apply that fails gives an image of another shape: where most of a turn does,
+    # the learn prime was unlucky and the learn is made again at another prime.
+    composite, tasks = params.composite, params.tasks
+    u32 = composite == 1
     basis, pairset, hashtable, permutation =
         f4_initialize_structs(ring, monoms, coeffs, params, make_monic=false)
     basis_zz = clear_denominators!(basis, deepcopy=false)
-    state = ModularState{BigInt, C, Int32}(basis_zz.coeffs)
-    prime = _groebner_guess_lucky_prime(state, ring, basis_zz, pairset, hashtable, params)
+    state = ModularState{BigInt, C, UInt32}(basis_zz.coeffs)
+    pristine = deepcopy((pairset, hashtable))
+    learnt = Ref{Any}(nothing)
+    shape = Ref{Any}(nothing)
+    last_rejected = Ref{Union{Nothing, Vector{Vector{C}}}}(nothing)
+    relearn = Threads.Atomic{Bool}(false)
+    failed = (nothing, nothing)
+    CN = CompositeNumber{composite, Int32}
 
-    # Learn
-    ring_ff, basis_ff = modular_reduce_mod_p!(ring, basis_zz, prime, deepcopy=true)
-    params_zp = param_mod_p(params, prime)
-    trace = trace_initialize(ring_ff, basis_ff, hashtable, permutation, params_zp)
-    f4_learn!(trace, pairset, params_zp)
+    function learn(p)
+        modular_accept_prime(state, p) || return nothing
+        last_rejected[] = nothing
+        relearn[] = false
+        ps, ht = deepcopy(pristine)
+        ring_ff, basis_ff = _reduce_mod_p_maybe_u32(ring, basis_zz, p, u32)
+        params_zp = _param_mod_p_maybe_u32(params, p, u32)
+        trace = trace_initialize(ring_ff, basis_ff, ht, permutation, params_zp)
+        f4_learn!(trace, ps, params_zp)
+        learnt[] = (trace, ring_ff, ht)
+        shape[] = map(length, trace.gb_basis.coeffs)
+        tr = u32 ? trace : trace_copy(trace, PolynomialRepresentation(M, CN, false), CN)
+        tr, (shape[], [UInt32.(c) for c in trace.gb_basis.coeffs])
+    end
 
-    # CRT and rational reconstruction settings
-    # TODO: no need to deepcopy!
-    push!(state.used_primes, prime)
-    push!(state.gb_coeffs_ff_all, deepcopy(trace.gb_basis.coeffs))
-    modular_prepare!(state)
-    witness_set = modular_witness_set(state.gb_coeffs_zz, params)
+    function apply(tr, ps)
+        relearn[] && return fill(failed, length(ps))
+        if u32
+            p = ps[1]
+            modular_accept_prime(state, p) || return [nothing]
+            # the input reduced modulo p straight into the buffer, kept from one apply to the
+            # next (the replay needs it)
+            _reduce_input_in_place!(tr, basis_zz, p)
+            tr.ring = PolyRing(ring.nvars, ring.ord, UInt(p), :zp)
+            if !f4_apply!(tr, _param_mod_p_maybe_u32(params, p, true))
+                trace_recover!(tr)
+                return [failed]
+            end
+            return [(shape[], [copy(c) for c in tr.gb_basis.coeffs])]
+        end
+        all(p -> modular_accept_prime(state, p), ps) || return fill(nothing, composite)
+        primes_x = ntuple(k -> Int32(ps[k]), composite)
+        ring_zp_x, basis_zp_x = modular_reduce_mod_p_in_batch!(ring, basis_zz, primes_x)
+        tr.buf_basis = basis_zp_x
+        tr.ring = ring_zp_x
+        if !f4_apply!(tr, param_mod_p(params, CN(primes_x), using_wide_type_for_coeffs=false))
+            trace_recover!(tr)
+            return fill(failed, composite)
+        end
+        [(shape[], c) for c in ir_unpack_composite_coefficients(tr.gb_basis.coeffs)]
+    end
 
-    # Continue to compute Groebner bases modulo different primes in batches. 
-    composite = params.composite
-    tasks = params.tasks
-    batch_scaling = params.batch_scaling
-    primes_used = 1
-    correct_basis = false
-    batch = composite * tasks
+    function check(qq, p)
+        trace, ring_ff, ht = learnt[]
+        state.gb_coeffs_qq = qq
+        valid = modular_lift_check!(
+            state,
+            ring_ff,
+            basis,
+            basis_zz,
+            trace.gb_basis,
+            ht,
+            params,
+            heuristic=false
+        )
+        valid && return true
+        # A rank drop at the learn prime can make every apply reproduce the
+        # same incomplete basis. Failed images tell lift to learn a new trace.
+        if last_rejected[] == qq
+            relearn[] = true
+        else
+            last_rejected[] = deepcopy(qq)
+        end
+        false
+    end
 
-    # Initialize a tracer that computes the bases using composite numbers
-    trace_x = trace_copy(
-        trace,
-        PolynomialRepresentation(M, CompositeNumber{composite, Int32}, false),
-        CompositeNumber{composite, Int32}
+    r = RationalReconstruction.lift(
+        learn,
+        apply,
+        check;
+        bits=31,
+        # Any number of initial primes can divide an input coefficient.
+        maxlearn=typemax(Int),
+        block=composite,
+        threads=tasks,
+        turn=n -> max(round(Int, n * params.batch_scaling), 1),
+        integers=_INTEGERS[],
+        crt=_LIFT_CRT
     )
-
-    # Task local buffers
-    task_results = Vector{Task}(undef, tasks)
-    tasklocal_trace_x = map(_ -> deepcopy(trace_x), 1:tasks)
-    tasklocal_gb_coeffs = Vector{Vector{Tuple{Int32, Vector{Vector{Int32}}}}}(undef, tasks)
-    for i in 1:tasks
-        tasklocal_gb_coeffs[i] = Vector{Tuple{Int, Vector{Vector{Int32}}}}()
-    end
-    tasklocal_params = map(_ -> deepcopy(params), 1:tasks)
-
-    while !correct_basis
-        batch = get_next_batch(primes_used, batch, batch_scaling, composite, tasks)
-        @invariant iszero(batch % (composite * tasks))
-
-        tasklocal_primes =
-            [map(_ -> Int32(modular_next_prime!(state)), 1:div(batch, tasks)) for _ in 1:tasks]
-        for i in 1:tasks
-            empty!(tasklocal_gb_coeffs[i])
-        end
-
-        data_chunks = split_round_robin(1:composite:batch, tasks)
-        for (tid, chunk) in enumerate(data_chunks)
-            task = @spawn begin
-                _process_chunk(
-                    chunk,
-                    ring,
-                    basis_zz,
-                    composite,
-                    tasklocal_trace_x[tid],
-                    tasklocal_primes[tid],
-                    tasklocal_params[tid],
-                    tasklocal_gb_coeffs[tid]
-                )
-            end
-            task_results[tid] = task
-        end
-        for task in task_results
-            wait(task)
-        end
-
-        primes_used += batch
-
-        tasklocal_gb_coeffs_union = reduce(vcat, tasklocal_gb_coeffs)
-        sort!(tasklocal_gb_coeffs_union, by=first, rev=true)
-        for (prime_, coeffs_ff_) in tasklocal_gb_coeffs_union
-            push!(state.used_primes, prime_)
-            push!(state.gb_coeffs_ff_all, coeffs_ff_)
-        end
-
-        crt_vec_partial!(
-            state.gb_coeffs_zz,
-            state.modulo,
-            state.gb_coeffs_ff_all,
-            state.used_primes,
-            witness_set,
-            state.crt_mask
-        )
-        success_reconstruct = ratrec_vec_partial!(
-            state.gb_coeffs_qq,
-            state.gb_coeffs_zz,
-            state.modulo,
-            witness_set,
-            state.ratrec_mask
-        )
-
-        if !success_reconstruct
-            continue
-        end
-
-        if params.heuristic_check
-            success_check =
-                modular_lift_heuristic_check_partial(state.gb_coeffs_qq, state.modulo, witness_set)
-            if !success_check
-                continue
-            end
-        end
-
-        # Perform full reconstruction
-        crt_vec_full!(
-            state.gb_coeffs_zz,
-            state.modulo,
-            state.gb_coeffs_ff_all,
-            state.used_primes,
-            state.crt_mask;
-            tasks=params.tasks
-        )
-        success_reconstruct = ratrec_vec_full!(
-            state.gb_coeffs_qq,
-            state.gb_coeffs_zz,
-            state.modulo,
-            state.ratrec_mask,
-            tasks=params.tasks
-        )
-
-        # This should happen rarely
-        if !success_reconstruct
-            continue
-        end
-
-        correct_basis =
-            modular_lift_check!(state, ring_ff, basis, basis_zz, trace.gb_basis, hashtable, params)
-    end
-
-    gb_monoms, _ = basis_export_data(trace.gb_basis, hashtable)
-    gb_coeffs_qq = state.gb_coeffs_qq
-
-    return gb_monoms, gb_coeffs_qq
+    r === nothing && throw("Cannot find a lucky prime. Groebner.jl gives up.")
+    trace, _, ht = learnt[]
+    gb_monoms, _ = basis_export_data(trace.gb_basis, ht)
+    gb_monoms, r.qq
 end
 
 ###
@@ -412,7 +368,6 @@ function _groebner_classic_modular(
     push!(state.used_primes, prime)
     push!(state.gb_coeffs_ff_all, basis_ff.coeffs)
     modular_prepare!(state)
-    witness_set = modular_witness_set(state.gb_coeffs_zz, params)
 
     # At this point, either the reconstruction or the correctness check failed.
     # Continue to compute Groebner bases modulo different primes in batches. 
@@ -436,57 +391,20 @@ function _groebner_classic_modular(
             primes_used += 1
         end
 
-        crt_vec_partial!(
-            state.gb_coeffs_zz,
-            state.modulo,
-            state.gb_coeffs_ff_all,
-            state.used_primes,
-            witness_set,
-            state.crt_mask
+        # Every coefficient is checked modulo the last prime: the heuristic check on
+        # the sizes, which assumes a balanced reconstruction, is not needed
+        modular_lift_basis!(state, params.tasks) || continue
+        correct_basis = modular_lift_check!(
+            state,
+            ring_ff,
+            basis,
+            basis_zz,
+            basis_ff,
+            hashtable,
+            params,
+            heuristic=false
         )
-        success_reconstruct = ratrec_vec_partial!(
-            state.gb_coeffs_qq,
-            state.gb_coeffs_zz,
-            state.modulo,
-            witness_set,
-            state.ratrec_mask
-        )
-
-        if !success_reconstruct
-            continue
-        end
-
-        if params.heuristic_check
-            success_check =
-                modular_lift_heuristic_check_partial(state.gb_coeffs_qq, state.modulo, witness_set)
-            if !success_check
-                continue
-            end
-        end
-
-        # Perform full reconstruction
-        crt_vec_full!(
-            state.gb_coeffs_zz,
-            state.modulo,
-            state.gb_coeffs_ff_all,
-            state.used_primes,
-            state.crt_mask,
-            tasks=params.tasks
-        )
-        success_reconstruct = ratrec_vec_full!(
-            state.gb_coeffs_qq,
-            state.gb_coeffs_zz,
-            state.modulo,
-            state.ratrec_mask,
-            tasks=params.tasks
-        )
-
-        if !success_reconstruct
-            continue
-        end
-
-        correct_basis =
-            modular_lift_check!(state, ring_ff, basis, basis_zz, basis_ff, hashtable, params)
+        correct_basis || modular_lift_reset!(state)
     end
 
     gb_monoms, _ = basis_export_data(basis_ff, hashtable)
