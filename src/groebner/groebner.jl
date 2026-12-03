@@ -314,10 +314,13 @@ function _groebner_learn_and_apply(
         apply,
         check;
         bits=31,
+        # Any number of initial primes can divide an input coefficient.
+        maxlearn=typemax(Int),
         block=composite,
         threads=tasks,
         turn=n -> max(round(Int, n * params.batch_scaling), 1),
-        integers=_INTEGERS[]
+        integers=_INTEGERS[],
+        crt=_LIFT_CRT
     )
     r === nothing && throw("Cannot find a lucky prime. Groebner.jl gives up.")
     trace, _, ht = learnt[]

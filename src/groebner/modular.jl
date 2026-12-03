@@ -260,6 +260,9 @@ end
 # per element, the element times it (RationalReconstruction's integers mode, as grobx does)
 const _INTEGERS = Ref(false)
 
+# RationalReconstruction's FLINT tree stores moduli as 64-bit limbs.
+const _LIFT_CRT = Sys.WORD_SIZE == 32 ? :garner : :tree
+
 # Lifts the coefficients of the basis from its images modulo the primes used but the
 # last, a coefficient being kept only where it reduces to its image modulo the last.
 # Each polynomial keeps the chain of the denominators found; MQRR (Monagan 2004)
@@ -279,7 +282,8 @@ const _INTEGERS = Ref(false)
         state.lift_open,
         state.lift_chains,
         (i, j, c) -> RationalReconstruction.fits(c, witness[i][j], prime);
-        ntasks=tasks
+        ntasks=tasks,
+        crt=_LIFT_CRT
     )
 end
 
