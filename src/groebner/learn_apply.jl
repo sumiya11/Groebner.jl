@@ -257,7 +257,7 @@ end
 # The trace made usable again after a failed apply
 function trace_recover!(trace)
     trace.nfail += 1
-    _replay_forget!(trace)
+    trace.replay = nothing
     empty!(trace.matrix_sorted_columns)
     C = eltype(eltype(trace.buf_basis.coeffs))
     coeffs = Vector{Vector{C}}(undef, length(trace.input_basis.monoms))

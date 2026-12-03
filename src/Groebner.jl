@@ -135,6 +135,7 @@ include("input_output/AbstractAlgebra.jl")
 #= generic f4 =#
 include("f4/hashtable.jl")
 include("f4/basis.jl")
+include("f4/replay.jl")
 include("f4/trace.jl")
 include("f4/matrix.jl")
 
@@ -148,7 +149,6 @@ include("f4/linalg/backend_randomized_threaded.jl")
 include("f4/linalg/backend_learn_apply.jl")
 include("f4/linalg/backend_learn_apply_threaded.jl")
 include("f4/linalg/backend_blocked.jl")
-include("f4/replay.jl")
 
 include("f4/sort.jl")
 include("f4/f4.jl")
