@@ -280,11 +280,14 @@ end
         sgn != pivot_indices[i] && return (false, false)
     end
 
+    # A support smaller than at learn time (a coefficient that vanishes modulo this prime) does not
+    # make the prime bad: the recorded reducers still cover every monomial. Only the cached column
+    # order no longer applies.
     if cache_column_order
         matrix_pivot_signature =
             matrix_compute_pivot_signature(basis.monoms, basis.n_processed + 1, matrix.npivots)
         if matrix_pivot_signature != trace.matrix_pivot_signatures[f4_iteration]
-            return false, false
+            return true, false
         end
     end
 
@@ -442,13 +445,8 @@ end
         sgn != pivot_indices[i] && return false
     end
 
-    if cache_column_order
-        matrix_pivot_signature =
-            matrix_compute_pivot_signature(basis.monoms, basis.n_processed + 1, matrix.npivots)
-        if matrix_pivot_signature != trace.matrix_pivot_signatures[f4_iteration]
-            return false
-        end
-    end
+    # The supports of the output are checked against those of the learn in
+    # f4_standardize_basis_in_apply!, where a vanished coefficient is put back as a zero
 
     basis.n_filled = matrix.npivots + basis.n_processed
     basis.n_processed = matrix.npivots
@@ -469,11 +467,27 @@ function f4_standardize_basis_in_apply!(ring::PolyRing, trace::Trace, arithmetic
     output_nonredundant = trace.output_nonredundant_indices
     output_sort = trace.output_sort_indices
     @inbounds for i in 1:(basis.n_processed)
-        basis.coeffs[i] = buf.coeffs[output_nonredundant[output_sort[i]]]
+        j = output_nonredundant[output_sort[i]]
+        if buf.monoms[j] == basis.monoms[i]
+            basis.coeffs[i] = buf.coeffs[j]
+            continue
+        end
+        # a coefficient vanished modulo this prime: the support must be a subset of the learnt one
+        c = zeros(eltype(buf.coeffs[j]), length(basis.monoms[i]))
+        k = 1
+        for t in eachindex(basis.monoms[i])
+            if k <= length(buf.monoms[j]) && buf.monoms[j][k] == basis.monoms[i][t]
+                c[t] = buf.coeffs[j][k]
+                k += 1
+            end
+        end
+        k == length(buf.monoms[j]) + 1 || return false
+        basis.coeffs[i] = c
     end
     buf.n_processed = buf.n_nonredundant = 0
     buf.n_filled = trace.input_basis.n_filled
     basis_make_monic!(basis, arithmetic, false)
+    true
 end
 
 @timeit _TIMER function f4_apply!(trace::Trace, params::AlgorithmParameters)
@@ -534,7 +548,7 @@ end
         !flag && return false
     end
 
-    f4_standardize_basis_in_apply!(ring, trace, params.arithmetic)
+    f4_standardize_basis_in_apply!(ring, trace, params.arithmetic) || return false
 
     trace.napply += 1
 
