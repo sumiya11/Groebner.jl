@@ -42,6 +42,8 @@ mutable struct Trace{C1 <: Coeff, C2 <: Coeff, M <: Monom, Ord1, Ord2}
 
     napply::Int
     nfail::Int
+    # set by the multi-modular loop of the call once its lift is done
+    abort::Threads.Atomic{Bool}
 end
 
 function trace_initialize_empty(
@@ -92,7 +94,8 @@ function trace_initialize(
         params,
         PolynomialRepresentation(ExponentVector{UInt64}, UInt64, false),
         0,
-        0
+        0,
+        Threads.Atomic{Bool}(false)
     )
 end
 
@@ -152,7 +155,8 @@ function trace_copy(
         trace.params,
         new_representation,
         trace.napply,
-        trace.nfail
+        trace.nfail,
+        trace.abort
     )
 end
 

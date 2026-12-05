@@ -487,6 +487,38 @@ end
 end
 
 # !!! note that this function may modify the given hashtable!
+# n/d mod p for each coefficient, the polynomials shared among tasks; nothing where p divides
+# a denominator
+function _check_coeffs_mod_p(qq::Vector{Vector{T}}, prime, tasks::Int) where {T <: CoeffQQ}
+    p = UInt64(prime)
+    out = [Vector{CoeffModular}(undef, length(c)) for c in qq]
+    bad = Threads.Atomic{Bool}(false)
+    n = length(qq)
+    nt = max(1, min(tasks, n))
+    @sync for t in 1:nt
+        Threads.@spawn _check_coeffs_mod_p_part!(out, qq, p, t:nt:n, bad)
+    end
+    bad[] ? nothing : out
+end
+
+function _check_coeffs_mod_p_part!(out, qq, p::UInt64, range, bad)
+    @inbounds for i in range
+        c, o = qq[i], out[i]
+        for j in eachindex(c)
+            num = UInt64(_fdiv_ui(numerator(c[j]), p))
+            d = denominator(c[j])
+            if isone(d)
+                o[j] = CoeffModular(num)
+            else
+                dp = UInt64(_fdiv_ui(d, p))
+                iszero(dp) && (bad[] = true; return nothing)
+                o[j] = CoeffModular(mod(widemul(num, invmod(dp, p)), p))
+            end
+        end
+    end
+    nothing
+end
+
 @timeit _TIMER function modular_lift_randomized_check!(
     state::ModularState,
     ring::PolyRing,
@@ -500,9 +532,15 @@ end
         prime = modular_random_prime(state, params.rng)
         ring_ff, input_ff = modular_reduce_mod_p!(ring, input_zz, prime, deepcopy=true)
         # TODO: do we really need to re-scale things to be fraction-free?
-        gb_coeffs_zz = _clear_denominators!(state.gb_coeffs_qq)
-        gb_zz = basis_deep_copy_with_new_coeffs(gb_ff, gb_coeffs_zz)
-        ring_ff, gb_ff = modular_reduce_mod_p!(ring, gb_zz, prime, deepcopy=false)
+        # the basis is made monic below: each coefficient n/d reduced on its own, by tasks
+        cf = _check_coeffs_mod_p(state.gb_coeffs_qq, prime, params.tasks)
+        if cf === nothing
+            gb_coeffs_zz = _clear_denominators!(state.gb_coeffs_qq)
+            gb_zz = basis_deep_copy_with_new_coeffs(gb_ff, gb_coeffs_zz)
+            ring_ff, gb_ff = modular_reduce_mod_p!(ring, gb_zz, prime, deepcopy=false)
+        else
+            gb_ff = basis_deep_copy_with_new_coeffs(gb_ff, cf)
+        end
         arithmetic = select_arithmetic(CoeffModular, prime, :auto, false)
         basis_make_monic!(gb_ff, arithmetic, params.changematrix)
         # Check that some polynomial is not reduced to zero

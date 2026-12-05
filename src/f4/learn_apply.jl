@@ -514,6 +514,9 @@ end
         iters += 1
 
         if !isnothing(replay)
+            # a turn the lift no longer needs stops here; with tasks, the lift gets a thread
+            trace.abort[] && return false
+            params.tasks > 1 && yield()
             _replay_iteration!(replay.steps[iters], trace, iters, basis, matrix, params) ||
                 return false
             basis_update!(basis, hashtable)
