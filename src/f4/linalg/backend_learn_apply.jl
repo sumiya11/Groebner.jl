@@ -12,14 +12,15 @@ function linalg_learn_sparse!(
     trace::Trace,
     matrix::MacaulayMatrix,
     basis::Basis,
-    arithmetic::AbstractArithmetic
+    arithmetic::AbstractArithmetic;
+    tasks::Int=1
 )
     sort_matrix_upper_rows!(matrix) # for the AB part
     sort_matrix_lower_rows!(matrix) # for the CD part
 
     # Reduce CD with AB
     if _fast_arith(arithmetic)
-        linalg_reduce_matrix_lower_part_blocked!(trace, matrix, basis, arithmetic, true)
+        linalg_reduce_matrix_lower_part_blocked!(trace, matrix, basis, arithmetic, true, tasks=tasks)
     else
         linalg_learn_reduce_matrix_lower_part!(trace, matrix, basis, arithmetic)
     end

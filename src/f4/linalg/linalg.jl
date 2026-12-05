@@ -182,8 +182,10 @@ function _linalg_main_with_trace!(
     rng::AbstractRNG
 )
     flag = if linalg.algorithm === :learn
-        # At the moment, this never opts for multi-threading
-        if linalg_should_use_threading(matrix, linalg, tasks)
+        # one prime below 2^31: the blocked learn, its sketch on tasks
+        if _fast_arith(arithmetic)
+            linalg_learn_sparse!(trace, matrix, basis, arithmetic, tasks=tasks)
+        elseif linalg_should_use_threading(matrix, linalg, tasks)
             linalg_learn_sparse_threaded!(trace, matrix, basis, tasks, arithmetic)
         else
             linalg_learn_sparse!(trace, matrix, basis, arithmetic)
