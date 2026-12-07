@@ -26,4 +26,5 @@ jobs:
       env:
         GITHUB_TOKEN: ${{ secrets.BENCHMARK_KEY }}
         PR_NUMBER: ${{ github.event.number }}
+        BENCHMARK_BASE_REV: ${{ github.event.pull_request.base.sha || 'master' }}
       run: julia --threads=4 ./scripts/benchmark_CI/runtests.jl 2
