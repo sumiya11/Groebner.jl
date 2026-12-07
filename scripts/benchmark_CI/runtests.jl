@@ -172,7 +172,9 @@ function post(fail, table)
     else
         println(io, "No regressions detected✅")
     end
-    table_header = ["Problem", "Master", "This commit", "Result"]
+    base_rev = get(ENV, "BENCHMARK_BASE_REV", "master")
+    baseline = "Base ($(first(base_rev, 7)))"
+    table_header = ["Problem", baseline, "This commit", "Result"]
     pretty_table(
         io,
         table,

@@ -129,11 +129,22 @@ function groebner_apply0!(
     result = io_convert_ir_to_polynomials(
         ring,
         polynomials,
-        wrapped_trace.gb_support,
-        gb_coeffs,
+        apply_drop_zeros(wrapped_trace.gb_support, gb_coeffs)...,
         options
     )
     flag, result
+end
+
+# A coefficient of the basis may vanish modulo the prime of an apply: the output in coefficients
+# keeps the support of the learn, the output in polynomials drops these terms.
+function apply_drop_zeros(support, coeffs)
+    any(c -> any(iszero, c), coeffs) || return support, coeffs
+    monoms, kept = similar(support), similar(coeffs)
+    for i in eachindex(coeffs)
+        nz = findall(!iszero, coeffs[i])
+        monoms[i], kept[i] = support[i][nz], coeffs[i][nz]
+    end
+    monoms, kept
 end
 
 # batch of polynomials => batch of polynomials
@@ -151,8 +162,7 @@ function groebner_apply_batch0!(
         i -> io_convert_ir_to_polynomials(
             ir_batch[i][1],
             batch[i],
-            wrapped_trace.gb_support,
-            gb_batch[i],
+            apply_drop_zeros(wrapped_trace.gb_support, gb_batch[i])...,
             options
         ),
         1:length(gb_batch)
@@ -254,19 +264,26 @@ function __groebner_apply1!(
     flag, gb_coeffs2
 end
 
+# The trace made usable again after a failed apply
+function trace_recover!(trace)
+    trace.nfail += 1
+    trace.replay = nothing
+    empty!(trace.matrix_sorted_columns)
+    C = eltype(eltype(trace.buf_basis.coeffs))
+    coeffs = Vector{Vector{C}}(undef, length(trace.input_basis.monoms))
+    for i in 1:(trace.input_basis.n_filled)
+        coeffs[i] = Vector{C}(undef, length(trace.input_basis.monoms[i]))
+    end
+    trace.buf_basis = basis_deep_copy_with_new_coeffs(trace.input_basis, coeffs)
+    nothing
+end
+
 function groebner_apply2!(trace, params)
     flag, ring, gb_coeffs = _groebner_apply2!(trace, params)
     if !flag
         # Recover trace
         @info "Trace might be corrupted. Recovering..." maxlog = 1
-        trace.nfail += 1
-        empty!(trace.matrix_sorted_columns)
-        C = eltype(eltype(trace.buf_basis.coeffs))
-        coeffs = Vector{Vector{C}}(undef, length(trace.input_basis.monoms))
-        for i in 1:(trace.input_basis.n_filled)
-            coeffs[i] = Vector{C}(undef, length(trace.input_basis.monoms[i]))
-        end
-        trace.buf_basis = basis_deep_copy_with_new_coeffs(trace.input_basis, coeffs)
+        trace_recover!(trace)
         return flag, ring, gb_coeffs
     end
     flag, ring, gb_coeffs

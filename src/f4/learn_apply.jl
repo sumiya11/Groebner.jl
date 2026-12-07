@@ -252,7 +252,8 @@ end
     symbol_ht::MonomialHashtable,
     f4_iteration::Int,
     cache_column_order::Bool,
-    params::AlgorithmParameters
+    params::AlgorithmParameters,
+    recording
 )
     # We bypass the sorting of the matrix columns when apply is used the second
     # time
@@ -268,8 +269,10 @@ end
         matrix_fill_column_to_monom_map!(matrix, symbol_ht)
     end
 
+    capture = isnothing(recording) ? nothing : _replay_capture_start(matrix)
     flag = linalg_main!(matrix, basis, params, trace, linalg=LinearAlgebra(:apply, :sparse))
     !flag && return (false, false)
+    isnothing(recording) || _replay_capture_end!(recording, capture, matrix)
 
     matrix_convert_rows_to_basis_elements!(matrix, basis, ht, symbol_ht, params)
 
@@ -284,7 +287,7 @@ end
         matrix_pivot_signature =
             matrix_compute_pivot_signature(basis.monoms, basis.n_processed + 1, matrix.npivots)
         if matrix_pivot_signature != trace.matrix_pivot_signatures[f4_iteration]
-            return false, false
+            return true, false
         end
     end
 
@@ -367,10 +370,241 @@ end
     basis::Basis,
     matrix::MacaulayMatrix,
     hashtable::MonomialHashtable{M},
-    symbol_ht::MonomialHashtable{M},
     f4_iteration::Int,
     cache_column_order::Bool,
-    params::AlgorithmParameters
+    params::AlgorithmParameters,
+    replay,
+    recording
+) where {M}
+    if isnothing(replay)
+        symbol_ht = hashtable_initialize_secondary(hashtable)
+        f4_assemble_final_matrix!(
+            trace,
+            basis,
+            matrix,
+            hashtable,
+            symbol_ht,
+            f4_iteration,
+            cache_column_order
+        )
+        isnothing(recording) || _replay_capture_final!(recording, matrix, symbol_ht)
+    else
+        symbol_ht = _replay_restore_final!(replay, trace, matrix)
+    end
+
+    arithmetic = params.arithmetic
+    if _fast_arith(arithmetic) && first.(matrix.upper_rows) == trace.matrix_nonzeroed_rows[end]
+        if !isnothing(replay)
+            return _replay_autoreduce!(trace, basis, matrix, hashtable, symbol_ht, arithmetic)
+        elseif length(trace.output_nonredundant_indices) < matrix.nrows_filled_upper
+            return f4_autoreduce_outputs!(trace, basis, matrix, hashtable, symbol_ht, arithmetic)
+        end
+    end
+    flag = linalg_autoreduce!(matrix, basis, params, linalg=LinearAlgebra(:apply, :sparse))
+    !flag && return false
+
+    matrix_convert_rows_to_basis_elements!(matrix, basis, hashtable, symbol_ht, params)
+
+    # Check that the leading terms were not reduced to zero accidentally
+    pivot_indices = trace.matrix_pivot_indices[f4_iteration]
+    matrix.npivots == length(pivot_indices) || return false
+    @inbounds for i in 1:(matrix.npivots)
+        sgn = basis.monoms[basis.n_processed + i][1]
+        sgn != pivot_indices[i] && return false
+    end
+
+    for (i, k) in pairs(trace.output_sort_indices)
+        output = trace.output_nonredundant_indices[k]
+        current = basis.monoms[output]
+        expected = trace.gb_basis.monoms[i]
+        if current != expected
+            aligned = _pad_subset_coeffs(basis.coeffs[output], length(expected)) do a, b
+                current[a] == expected[b]
+            end
+            isnothing(aligned) && return false
+            basis.coeffs[output] = aligned
+        end
+    end
+
+    basis.n_filled = matrix.npivots + basis.n_processed
+    basis.n_processed = matrix.npivots
+
+    output_nonredundant = trace.output_nonredundant_indices
+    for i in 1:length(output_nonredundant)
+        basis.nonredundant_indices[i] = output_nonredundant[i]
+        basis.divmasks[i] = hashtable.divmasks[basis.monoms[basis.nonredundant_indices[i]][1]]
+    end
+    basis.n_nonredundant = length(output_nonredundant)
+    true
+end
+
+function _final_support_matches(support, expected, ht, symbol_ht, matrix)
+    length(support) == length(expected) || return false
+    for j in eachindex(support)
+        monom = symbol_ht.monoms[matrix.column_to_monom[support[j]]]
+        monom_is_equal(monom, ht.monoms[expected[j]]) || return false
+    end
+    true
+end
+
+# Only trailing terms may disappear. Keep every coefficient vector in the
+# learned coordinate order for replay, lifting and the coefficient-only API.
+function _pad_subset_coeffs(matches, coeffs, nlearned)
+    0 < length(coeffs) < nlearned || return nothing
+    matches(1, 1) || return nothing
+    aligned = fill(zero(first(coeffs)), nlearned)
+    j = 1
+    for i in eachindex(aligned)
+        if matches(j, i)
+            aligned[i] = coeffs[j]
+            j += 1
+            j > length(coeffs) && return aligned
+        end
+    end
+    nothing
+end
+
+function _align_final_coeffs(support, coeffs, expected, ht, symbol_ht, matrix)
+    if length(support) == length(expected)
+        return _final_support_matches(support, expected, ht, symbol_ht, matrix) ? coeffs : nothing
+    end
+    _pad_subset_coeffs(coeffs, length(expected)) do a, b
+        monom = symbol_ht.monoms[matrix.column_to_monom[support[a]]]
+        monom_is_equal(monom, ht.monoms[expected[b]])
+    end
+end
+
+function f4_autoreduce_outputs!(trace, basis, matrix, ht, symbol_ht, arithmetic)
+    outputs = trace.output_nonredundant_indices
+    rows = outputs .- basis.n_processed
+    # Learn records the upper rows in increasing pivot-column order and selects
+    # outputs in reverse order. Thus every new lower pivot is already reduced
+    # against all pivots to its right, including earlier lanes in its block.
+    matrix.lower_rows = matrix.upper_rows[rows]
+    matrix.lower_to_coeffs = matrix.upper_to_coeffs[rows]
+    deleteat!(matrix.upper_rows, Iterators.reverse(rows))
+    deleteat!(matrix.upper_to_coeffs, Iterators.reverse(rows))
+    matrix.nrows_filled_lower = length(rows)
+    matrix.nrows_filled_upper = length(matrix.upper_rows)
+    flag = linalg_reduce_matrix_lower_part_blocked!(trace, matrix, basis, arithmetic, false)
+    !flag && return false
+
+    basis_resize_if_needed!(basis, length(trace.matrix_nonzeroed_rows[end]))
+    for (i, k) in pairs(trace.output_sort_indices)
+        lead = matrix.lower_rows[k][1]
+        support = matrix.pivots[lead]
+        expected = trace.gb_basis.monoms[i]
+        aligned =
+            _align_final_coeffs(support, matrix.some_coeffs[k], expected, ht, symbol_ht, matrix)
+        isnothing(aligned) && return false
+        basis.coeffs[outputs[k]] = aligned
+    end
+    true
+end
+
+function f4_standardize_basis_in_apply!(ring::PolyRing, trace::Trace, arithmetic)
+    basis = trace.gb_basis
+    buf = trace.buf_basis
+    basis.n_processed = basis.n_filled = basis.n_nonredundant
+    output_nonredundant = trace.output_nonredundant_indices
+    output_sort = trace.output_sort_indices
+    @inbounds for i in 1:(basis.n_processed)
+        basis.coeffs[i] = buf.coeffs[output_nonredundant[output_sort[i]]]
+    end
+    buf.n_processed = buf.n_nonredundant = 0
+    buf.n_filled = trace.input_basis.n_filled
+    basis_make_monic!(basis, arithmetic, false)
+end
+
+@timeit _TIMER function f4_apply!(trace::Trace, params::AlgorithmParameters)
+    ring = trace.ring
+    basis = trace.buf_basis
+    hashtable = trace.hashtable
+
+    @invariant basis_well_formed(ring, basis, trace.hashtable)
+    @invariant params.reduced
+
+    iters_total = length(trace.matrix_infos) - 1
+    iters = 0
+
+    basis_make_monic!(basis, params.arithmetic, params.changematrix)
+
+    matrix = matrix_initialize(ring, eltype(eltype(basis.coeffs)))
+
+    basis_update!(basis, hashtable)
+
+    cache_column_order = true
+    cache_matrices = _fast_arith(params.arithmetic)
+    replay = cache_matrices ? trace.replay : nothing
+    recording = cache_matrices && isnothing(replay) ? ReplayCache(hashtable) : nothing
+    symbol_ht = isnothing(replay) ? hashtable_initialize_secondary(hashtable) : nothing
+
+    while iters < iters_total
+        iters += 1
+
+        if !isnothing(replay)
+            _replay_iteration!(replay.steps[iters], trace, iters, basis, matrix, params) ||
+                return false
+            basis_update!(basis, hashtable)
+            continue
+        end
+
+        f4_symbolic_preprocessing!(trace, iters, basis, matrix, hashtable, symbol_ht)
+
+        flag, new_cache_column_order = f4_reduction_apply!(
+            trace,
+            basis,
+            matrix,
+            hashtable,
+            symbol_ht,
+            iters,
+            cache_column_order,
+            params,
+            recording
+        )
+        !flag && return false
+        cache_column_order = new_cache_column_order && cache_column_order
+        # A trace shared by later primes must describe the full learned rows.
+        cache_column_order || (recording = nothing)
+
+        basis_update!(basis, hashtable)
+
+        hashtable_reinitialize!(symbol_ht)
+    end
+
+    if params.reduced
+        flag = f4_autoreduce_apply!(
+            trace,
+            basis,
+            matrix,
+            hashtable,
+            iters_total + 1,
+            cache_column_order,
+            params,
+            replay,
+            recording
+        )
+        !flag && return false
+    end
+
+    f4_standardize_basis_in_apply!(ring, trace, params.arithmetic)
+
+    isnothing(recording) || (trace.replay = recording)
+    trace.napply += 1
+
+    @invariant basis_well_formed(ring, trace.gb_basis, hashtable)
+
+    true
+end
+
+@timeit _TIMER function f4_assemble_final_matrix!(
+    trace::Trace,
+    basis::Basis,
+    matrix::MacaulayMatrix,
+    hashtable::MonomialHashtable{M},
+    symbol_ht::MonomialHashtable{M},
+    f4_iteration::Int,
+    cache_column_order::Bool
 ) where {M}
     lowrows, _ = trace.matrix_lower_rows[end]
     uprows, upmults = trace.matrix_upper_rows[end]
@@ -430,115 +664,5 @@ end
         matrix_fill_column_to_monom_map!(matrix, symbol_ht)
     end
 
-    flag = linalg_autoreduce!(matrix, basis, params, linalg=LinearAlgebra(:apply, :sparse))
-    !flag && return false
-
-    matrix_convert_rows_to_basis_elements!(matrix, basis, hashtable, symbol_ht, params)
-
-    # Check that the leading terms were not reduced to zero accidentally
-    pivot_indices = trace.matrix_pivot_indices[f4_iteration]
-    @inbounds for i in 1:(matrix.npivots)
-        sgn = basis.monoms[basis.n_processed + i][1]
-        sgn != pivot_indices[i] && return false
-    end
-
-    if cache_column_order
-        matrix_pivot_signature =
-            matrix_compute_pivot_signature(basis.monoms, basis.n_processed + 1, matrix.npivots)
-        if matrix_pivot_signature != trace.matrix_pivot_signatures[f4_iteration]
-            return false
-        end
-    end
-
-    basis.n_filled = matrix.npivots + basis.n_processed
-    basis.n_processed = matrix.npivots
-
-    output_nonredundant = trace.output_nonredundant_indices
-    for i in 1:length(output_nonredundant)
-        basis.nonredundant_indices[i] = output_nonredundant[i]
-        basis.divmasks[i] = hashtable.divmasks[basis.monoms[basis.nonredundant_indices[i]][1]]
-    end
-    basis.n_nonredundant = length(output_nonredundant)
-    true
-end
-
-function f4_standardize_basis_in_apply!(ring::PolyRing, trace::Trace, arithmetic)
-    basis = trace.gb_basis
-    buf = trace.buf_basis
-    basis.n_processed = basis.n_filled = basis.n_nonredundant
-    output_nonredundant = trace.output_nonredundant_indices
-    output_sort = trace.output_sort_indices
-    @inbounds for i in 1:(basis.n_processed)
-        basis.coeffs[i] = buf.coeffs[output_nonredundant[output_sort[i]]]
-    end
-    buf.n_processed = buf.n_nonredundant = 0
-    buf.n_filled = trace.input_basis.n_filled
-    basis_make_monic!(basis, arithmetic, false)
-end
-
-@timeit _TIMER function f4_apply!(trace::Trace, params::AlgorithmParameters)
-    ring = trace.ring
-    basis = trace.buf_basis
-    hashtable = trace.hashtable
-
-    @invariant basis_well_formed(ring, basis, trace.hashtable)
-    @invariant params.reduced
-
-    iters_total = length(trace.matrix_infos) - 1
-    iters = 0
-
-    basis_make_monic!(basis, params.arithmetic, params.changematrix)
-
-    symbol_ht = hashtable_initialize_secondary(hashtable)
-    matrix = matrix_initialize(ring, eltype(eltype(basis.coeffs)))
-
-    basis_update!(basis, hashtable)
-
-    cache_column_order = true
-
-    while iters < iters_total
-        iters += 1
-
-        f4_symbolic_preprocessing!(trace, iters, basis, matrix, hashtable, symbol_ht)
-
-        flag, new_cache_column_order = f4_reduction_apply!(
-            trace,
-            basis,
-            matrix,
-            hashtable,
-            symbol_ht,
-            iters,
-            cache_column_order,
-            params
-        )
-        !flag && return false
-        cache_column_order = new_cache_column_order && cache_column_order
-
-        basis_update!(basis, hashtable)
-
-        hashtable_reinitialize!(symbol_ht)
-    end
-
-    if params.reduced
-        symbol_ht = hashtable_initialize_secondary(hashtable)
-        flag = f4_autoreduce_apply!(
-            trace,
-            basis,
-            matrix,
-            hashtable,
-            symbol_ht,
-            iters_total + 1,
-            cache_column_order,
-            params
-        )
-        !flag && return false
-    end
-
-    f4_standardize_basis_in_apply!(ring, trace, params.arithmetic)
-
-    trace.napply += 1
-
-    @invariant basis_well_formed(ring, trace.gb_basis, hashtable)
-
-    true
+    nothing
 end
