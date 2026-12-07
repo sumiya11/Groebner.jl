@@ -161,6 +161,143 @@ function _blk_pivot!(A, T, cand, vals, l, i, matrix, pivots, mi, p, p2, ::Type{C
     true
 end
 
+
+# Learn: the lower rows that do not reduce to zero, read on a sketch W = S P, with S the lower
+# rows and P random (ncols x k) such that U P = 0 for the upper rows U. A row independent of
+# the previous ones in W is independent of them modulo U, and the converse holds with high
+# probability while k exceeds the rank. Lanes are added by chunks of 64 while W has rank k.
+
+# acc[1..k] -= x * V[base+1..base+k], kept in [0, p^2), 8 lanes at a time
+@inline function _sk_axpy!(acc::Vector{Int64}, V::Vector{UInt32}, base::Int, x::UInt32, k::Int, p2::Int64)
+    GC.@preserve acc V begin
+        pa = Ptr{NTuple{8, Int64}}(pointer(acc))
+        pv = Ptr{NTuple{8, UInt32}}(pointer(V, base + 1))
+        xx = Int64(x)
+        for q in 1:(k >> 3)
+            t = unsafe_load(pa, q) .- Int64.(unsafe_load(pv, q)) .* xx
+            unsafe_store!(pa, t .+ ifelse.(t .< 0, p2, Int64(0)), q)
+        end
+    end
+    nothing
+end
+
+const _SK_LANES = 64
+const _SK_MIN_ROWS = 64
+
+# P on the left columns, lanes l0+1..l0+kk: back substitution on the upper rows
+function _sk_left!(P, matrix, basis, pivots, nleft, k, l0, kk, p2, mi)
+    acc = zeros(Int64, kk)
+    @inbounds for c in nleft:-1:1
+        sup = pivots[c]
+        cf = basis.coeffs[matrix.upper_to_coeffs[c]]
+        fill!(acc, 0)
+        for t in 2:length(sup)
+            _sk_axpy!(acc, P, (Int(sup[t]) - 1) * k + l0, cf[t] % UInt32, kk, p2)
+        end
+        base = (c - 1) * k + l0
+        for l in 1:kk
+            P[base + l] = _blk_rem(acc[l], mi) % UInt32
+        end
+    end
+    nothing
+end
+
+# the rows `rows` of W = S P
+function _sk_rows!(W, P, matrix, basis, row_idx_to_coeffs, k, rows, p2, mi)
+    w = zeros(Int64, k)
+    @inbounds for i in rows
+        sup = matrix.lower_rows[i]
+        cf = basis.coeffs[row_idx_to_coeffs[i]]
+        fill!(w, 0)
+        for q in eachindex(sup)
+            _sk_axpy!(w, P, (Int(sup[q]) - 1) * k, cf[q] % UInt32, k, p2)
+        end
+        base = (i - 1) * k
+        for l in 1:k
+            W[base + l] = _blk_rem(w[l], mi) % UInt32
+        end
+    end
+    nothing
+end
+
+# a chunk of 64 lanes of W on the given rows; P by lanes, W by rows, on tasks
+function _sk_chunk(matrix, basis, pivots, row_idx_to_coeffs, nlow, nleft, ncols, p, rows, tasks)
+    k = _SK_LANES
+    p2 = p * p
+    mi = _MI(UInt64(p))
+    P = Vector{UInt32}(undef, ncols * k)
+    rng = Random.Xoshiro(rand(UInt64))
+    @inbounds for j in (nleft + 1):ncols, l in 1:k
+        P[(j - 1) * k + l] = rand(rng, UInt32(1):UInt32(p - 1))
+    end
+    nch = k >> 3
+    tp = max(1, min(tasks, nch))
+    @sync for t in 1:tp
+        a, b = (t - 1) * nch ÷ tp, t * nch ÷ tp
+        Threads.@spawn _sk_left!(P, matrix, basis, pivots, nleft, k, 8 * a, 8 * (b - a), p2, mi)
+    end
+    W = Vector{UInt32}(undef, nlow * k)
+    n = length(rows)
+    tw = max(1, min(tasks, n >> 4))
+    @sync for t in 1:tw
+        r = view(rows, ((t - 1) * n ÷ tw + 1):(t * n ÷ tw))
+        Threads.@spawn _sk_rows!(W, P, matrix, basis, row_idx_to_coeffs, k, r, p2, mi)
+    end
+    W
+end
+
+# row i of the sketch (chunks Ws) reduced by the pivots E; added to them where nonzero
+function _sk_eliminate!(w, E, pos, Ws, i, p, p2, mi)
+    k = _SK_LANES
+    K = length(w)
+    @inbounds for (c, W) in enumerate(Ws)
+        base, off = (i - 1) * k, (c - 1) * k
+        for l in 1:k
+            w[off + l] = Int64(W[base + l])
+        end
+    end
+    @inbounds for q in eachindex(pos)
+        m = _blk_rem(w[pos[q]], mi)
+        iszero(m) && continue
+        _sk_axpy!(w, E[q], 0, m % UInt32, K, p2)
+    end
+    lead = 0
+    @inbounds for l in 1:K
+        w[l] = _blk_rem(w[l], mi)
+        lead == 0 && !iszero(w[l]) && (lead = l)
+    end
+    lead == 0 && return false
+    inv = invmod(w[lead], p)
+    push!(E, UInt32[UInt32(_blk_rem(w[l] * inv, mi)) for l in 1:K])
+    push!(pos, lead)
+    true
+end
+
+# the rows not reduced to zero, or nothing where the lanes would reach nlow. Where W has rank
+# k, the rows up to there are classified right: one more chunk, the kept rows eliminated again
+function _blk_sketch_rows(matrix, basis, pivots, row_idx_to_coeffs, nlow, nleft, ncols, p, tasks)
+    p2 = p * p
+    mi = _MI(UInt64(p))
+    chunk(rows) = _sk_chunk(matrix, basis, pivots, row_idx_to_coeffs, nlow, nleft, ncols, p, rows, tasks)
+    Ws = [chunk(collect(1:nlow))]
+    E, pos, sel = Vector{UInt32}[], Int[], Int[]
+    w = zeros(Int64, _SK_LANES)
+    for i in 1:nlow
+        _sk_eliminate!(w, E, pos, Ws, i, p, p2, mi) || continue
+        push!(sel, i)
+        length(sel) < length(w) && continue
+        length(w) + _SK_LANES >= nlow && return nothing
+        push!(Ws, chunk(vcat(sel, collect((i + 1):nlow))))
+        w = zeros(Int64, length(w) + _SK_LANES)
+        empty!(E)
+        empty!(pos)
+        for r in sel
+            _sk_eliminate!(w, E, pos, Ws, r, p, p2, mi) || return nothing
+        end
+    end
+    sel
+end
+
 # Lower part of the matrix reduced by blocks of B rows. learn: records the useful reducers and
 # the rows not reduced to zero. apply: returns false as soon as a row reduces to zero. 
 # Without a trace: rows reduced to zero allowed, nothing is recorded.
@@ -169,7 +306,8 @@ function linalg_reduce_matrix_lower_part_blocked!(
     matrix::MacaulayMatrix{C},
     basis::Basis{C},
     arithmetic,
-    learn::Bool
+    learn::Bool;
+    tasks::Int=1
 ) where {C}
     B = _BLK
     _, ncols = size(matrix)
@@ -198,12 +336,20 @@ function linalg_reduce_matrix_lower_part_blocked!(
     umask = zeros(UInt32, rec ? nleft : 0)
     visited = Int[]
 
-    @inbounds for r0 in 1:B:nlow
-        nb = min(B, nlow - r0 + 1)
+    # learn: only the rows found not to reduce to zero on the sketch are reduced
+    rows = 1:nlow
+    if rec && nlow >= _SK_MIN_ROWS
+        sel = _blk_sketch_rows(matrix, basis, pivots, row_idx_to_coeffs, nlow, nleft, ncols, p, tasks)
+        sel === nothing || (rows = sel)
+    end
+    nr = length(rows)
+
+    @inbounds for r0 in 1:B:nr
+        nb = min(B, nr - r0 + 1)
         lmin, from = ncols + 1, ncols + 1
         for l in 1:nb
-            sup = matrix.lower_rows[r0 + l - 1]
-            cf = basis.coeffs[row_idx_to_coeffs[r0 + l - 1]]
+            sup = matrix.lower_rows[rows[r0 + l - 1]]
+            cf = basis.coeffs[row_idx_to_coeffs[rows[r0 + l - 1]]]
             for k in eachindex(sup)
                 j = Int(sup[k])
                 A[(j - 1) * B + l] = Int64(cf[k])
@@ -215,7 +361,7 @@ function linalg_reduce_matrix_lower_part_blocked!(
         _blk_reduce!(A, T, cand, lmin, from, matrix, basis, pivots, mi, p2, rec, umask, visited)
         nzmask = UInt32(0)
         for l in 1:nb
-            i = r0 + l - 1
+            i = rows[r0 + l - 1]
             if !_blk_pivot!(A, T, cand, vals, l, i, matrix, pivots, mi, p, p2, C)
                 learn || (buf.dirty = true; return false)
                 continue

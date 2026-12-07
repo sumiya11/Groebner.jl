@@ -257,8 +257,12 @@ function _groebner_learn_and_apply(
     relearn = Threads.Atomic{Bool}(false)
     failed = (nothing, nothing)
     CN = CompositeNumber{composite, Int32}
+    capture_lock = ReentrantLock()
+    shared = Ref{Any}(nothing)
+    abort = Threads.Atomic{Bool}(false)
 
     function learn(p)
+        shared[] = nothing
         modular_accept_prime(state, p) || return nothing
         last_rejected[] = nothing
         relearn[] = false
@@ -284,8 +288,10 @@ function _groebner_learn_and_apply(
             # next (the replay needs it)
             _reduce_input_in_place!(tr, basis_zz, p)
             tr.ring = PolyRing(ring.nvars, ring.ord, UInt(p), :zp)
-            if !f4_apply!(tr, _param_mod_p_maybe_u32(params, p, true))
+            if !apply_shared!(tr, _param_mod_p_maybe_u32(params, p, true))
                 trace_recover!(tr)
+                # stopped: neither a bad prime nor another shape
+                abort[] && return [nothing]
                 return [failed]
             end
             return [(shape[], [copy(c) for c in tr.gb_basis.coeffs])]
@@ -300,6 +306,22 @@ function _groebner_learn_and_apply(
             return fill(failed, composite)
         end
         [(shape[], c) for c in ir_unpack_composite_coefficients(tr.gb_basis.coeffs)]
+    end
+
+    # the replay recorded by the first copy of the trace to apply, the others waiting, then
+    # shared (read only) by every copy that never failed
+    function apply_shared!(tr, prm)
+        tr.abort = abort
+        (tr.replay !== nothing || tr.nfail > 0) && return f4_apply!(tr, prm)
+        @lock capture_lock begin
+            if shared[] === nothing
+                ok = f4_apply!(tr, prm)
+                ok && (shared[] = tr.replay)
+                return ok
+            end
+            tr.replay = shared[]
+        end
+        f4_apply!(tr, prm)
     end
 
     function check(qq, p)
@@ -337,7 +359,8 @@ function _groebner_learn_and_apply(
         threads=tasks,
         turn=n -> max(round(Int, n * params.batch_scaling), 1),
         integers=_INTEGERS[],
-        crt=_LIFT_CRT
+        crt=_LIFT_CRT,
+        log=(e, _) -> (e === :check || e === :fail) && (abort[] = e === :check)
     )
     r === nothing && throw("Cannot find a lucky prime. Groebner.jl gives up.")
     trace, _, ht = learnt[]
