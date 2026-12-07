@@ -216,7 +216,8 @@ function _reduce_mod_p_maybe_u32(ring, basis_zz, p, u32::Bool)
 end
 
 # x mod p for p < 2^64, x of any sign (GMP's mpz_fdiv_ui)
-_fdiv_ui(x::BigInt, p::UInt64) = ccall((:__gmpz_fdiv_ui, Base.GMP.libgmp), Culong, (Ref{BigInt}, Culong), x, p)
+_fdiv_ui(x::BigInt, p::UInt64) =
+    ccall((:__gmpz_fdiv_ui, Base.GMP.libgmp), Culong, (Ref{BigInt}, Culong), x, p)
 
 # The coefficients of the input modulo p written into the buffer of the trace, in UInt32.
 function _reduce_input_in_place!(trace, basis_zz, p::UInt64)
@@ -269,7 +270,9 @@ function _groebner_learn_and_apply(
         learnt[] = (trace, ring_ff, ht)
         shape[] = map(length, trace.gb_basis.coeffs)
         tr = u32 ? trace : trace_copy(trace, PolynomialRepresentation(M, CN, false), CN)
-        tr, (shape[], [UInt32.(c) for c in trace.gb_basis.coeffs])
+        # Match the scalar or unpacked composite images so CRT specializes on one residue type.
+        residue_type = u32 ? UInt32 : Int32
+        tr, (shape[], [residue_type.(c) for c in trace.gb_basis.coeffs])
     end
 
     function apply(tr, ps)
