@@ -269,7 +269,9 @@ function _groebner_learn_and_apply(
         learnt[] = (trace, ring_ff, ht)
         shape[] = map(length, trace.gb_basis.coeffs)
         tr = u32 ? trace : trace_copy(trace, PolynomialRepresentation(M, CN, false), CN)
-        tr, (shape[], [UInt32.(c) for c in trace.gb_basis.coeffs])
+        # Match the scalar or unpacked composite images so CRT specializes on one residue type.
+        residue_type = u32 ? UInt32 : Int32
+        tr, (shape[], [residue_type.(c) for c in trace.gb_basis.coeffs])
     end
 
     function apply(tr, ps)
