@@ -216,7 +216,8 @@ function _reduce_mod_p_maybe_u32(ring, basis_zz, p, u32::Bool)
 end
 
 # x mod p for p < 2^64, x of any sign (GMP's mpz_fdiv_ui)
-_fdiv_ui(x::BigInt, p::UInt64) = ccall((:__gmpz_fdiv_ui, Base.GMP.libgmp), Culong, (Ref{BigInt}, Culong), x, p)
+_fdiv_ui(x::BigInt, p::UInt64) =
+    ccall((:__gmpz_fdiv_ui, Base.GMP.libgmp), Culong, (Ref{BigInt}, Culong), x, p)
 
 # The coefficients of the input modulo p written into the buffer of the trace, in UInt32.
 function _reduce_input_in_place!(trace, basis_zz, p::UInt64)
