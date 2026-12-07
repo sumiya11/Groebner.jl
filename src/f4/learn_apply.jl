@@ -287,7 +287,7 @@ end
         matrix_pivot_signature =
             matrix_compute_pivot_signature(basis.monoms, basis.n_processed + 1, matrix.npivots)
         if matrix_pivot_signature != trace.matrix_pivot_signatures[f4_iteration]
-            return false, false
+            return true, false
         end
     end
 
@@ -413,17 +413,17 @@ end
         sgn != pivot_indices[i] && return false
     end
 
-    if cache_column_order
-        matrix_pivot_signature =
-            matrix_compute_pivot_signature(basis.monoms, basis.n_processed + 1, matrix.npivots)
-        if matrix_pivot_signature != trace.matrix_pivot_signatures[f4_iteration]
-            return false
-        end
-    end
-
     for (i, k) in pairs(trace.output_sort_indices)
         output = trace.output_nonredundant_indices[k]
-        basis.monoms[output] == trace.gb_basis.monoms[i] || return false
+        current = basis.monoms[output]
+        expected = trace.gb_basis.monoms[i]
+        if current != expected
+            aligned = _pad_subset_coeffs(basis.coeffs[output], length(expected)) do a, b
+                current[a] == expected[b]
+            end
+            isnothing(aligned) && return false
+            basis.coeffs[output] = aligned
+        end
     end
 
     basis.n_filled = matrix.npivots + basis.n_processed
@@ -447,6 +447,33 @@ function _final_support_matches(support, expected, ht, symbol_ht, matrix)
     true
 end
 
+# Only trailing terms may disappear. Keep every coefficient vector in the
+# learned coordinate order for replay, lifting and the coefficient-only API.
+function _pad_subset_coeffs(matches, coeffs, nlearned)
+    0 < length(coeffs) < nlearned || return nothing
+    matches(1, 1) || return nothing
+    aligned = fill(zero(first(coeffs)), nlearned)
+    j = 1
+    for i in eachindex(aligned)
+        if matches(j, i)
+            aligned[i] = coeffs[j]
+            j += 1
+            j > length(coeffs) && return aligned
+        end
+    end
+    nothing
+end
+
+function _align_final_coeffs(support, coeffs, expected, ht, symbol_ht, matrix)
+    if length(support) == length(expected)
+        return _final_support_matches(support, expected, ht, symbol_ht, matrix) ? coeffs : nothing
+    end
+    _pad_subset_coeffs(coeffs, length(expected)) do a, b
+        monom = symbol_ht.monoms[matrix.column_to_monom[support[a]]]
+        monom_is_equal(monom, ht.monoms[expected[b]])
+    end
+end
+
 function f4_autoreduce_outputs!(trace, basis, matrix, ht, symbol_ht, arithmetic)
     outputs = trace.output_nonredundant_indices
     rows = outputs .- basis.n_processed
@@ -467,8 +494,10 @@ function f4_autoreduce_outputs!(trace, basis, matrix, ht, symbol_ht, arithmetic)
         lead = matrix.lower_rows[k][1]
         support = matrix.pivots[lead]
         expected = trace.gb_basis.monoms[i]
-        _final_support_matches(support, expected, ht, symbol_ht, matrix) || return false
-        basis.coeffs[outputs[k]] = matrix.some_coeffs[k]
+        aligned =
+            _align_final_coeffs(support, matrix.some_coeffs[k], expected, ht, symbol_ht, matrix)
+        isnothing(aligned) && return false
+        basis.coeffs[outputs[k]] = aligned
     end
     true
 end
@@ -535,6 +564,8 @@ end
         )
         !flag && return false
         cache_column_order = new_cache_column_order && cache_column_order
+        # A trace shared by later primes must describe the full learned rows.
+        cache_column_order || (recording = nothing)
 
         basis_update!(basis, hashtable)
 

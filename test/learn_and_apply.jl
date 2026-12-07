@@ -541,11 +541,10 @@ end
     @test flag && gb_2 == gb_1
 
     # Cancellation of a trailing term:
-    # s-poly of x + y + 1 and x*y + y is y^2
-    # TODO: produce a warning here
+    # s-poly of x + y + 1 and x*y + y is y^2, the basis keeps its leading terms
     system_2 = [x + y + 1, x * y + y]
     flag, gb_2 = Groebner.groebner_apply!(trace, system_2)
-    @test !flag
+    @test flag && gb_2 == Groebner.groebner(system_2)
 
     # Input is a Groebner basis already:
     N = 3

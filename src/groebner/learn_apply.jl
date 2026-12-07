@@ -129,11 +129,22 @@ function groebner_apply0!(
     result = io_convert_ir_to_polynomials(
         ring,
         polynomials,
-        wrapped_trace.gb_support,
-        gb_coeffs,
+        apply_drop_zeros(wrapped_trace.gb_support, gb_coeffs)...,
         options
     )
     flag, result
+end
+
+# A coefficient of the basis may vanish modulo the prime of an apply: the output in coefficients
+# keeps the support of the learn, the output in polynomials drops these terms.
+function apply_drop_zeros(support, coeffs)
+    any(c -> any(iszero, c), coeffs) || return support, coeffs
+    monoms, kept = similar(support), similar(coeffs)
+    for i in eachindex(coeffs)
+        nz = findall(!iszero, coeffs[i])
+        monoms[i], kept[i] = support[i][nz], coeffs[i][nz]
+    end
+    monoms, kept
 end
 
 # batch of polynomials => batch of polynomials
@@ -151,8 +162,7 @@ function groebner_apply_batch0!(
         i -> io_convert_ir_to_polynomials(
             ir_batch[i][1],
             batch[i],
-            wrapped_trace.gb_support,
-            gb_batch[i],
+            apply_drop_zeros(wrapped_trace.gb_support, gb_batch[i])...,
             options
         ),
         1:length(gb_batch)

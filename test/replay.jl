@@ -30,6 +30,30 @@ end
     @test !isnothing(tr.replay.final)
 end
 
+@testset "a trailing term vanishes at the apply prime" begin
+    learn_prime, apply_prime = 268435399, 268435459
+    function system(p)
+        _, (x, y) = polynomial_ring(AbstractAlgebra.GF(p), ["x", "y"], internal_ordering=:degrevlex)
+        [x + y + 1, x * y + (apply_prime + 1) * y]
+    end
+    input, changed = system(learn_prime), system(apply_prime)
+    trace, learned = Groebner.groebner_learn(input)
+    expected = Groebner.groebner(changed)
+
+    # The first sparse apply must leave the trace usable for a full recording.
+    @test Groebner.groebner_apply!(trace, changed) == (true, expected)
+    @test Groebner.groebner_apply!(trace, input) == (true, learned)
+    @test !isnothing(only(values(trace.recorded_traces)).replay)
+    @test Groebner.groebner_apply!(trace, changed) == (true, expected)
+
+    # The coefficient API retains the learned slot for y in the row y^2.
+    ring = Groebner.PolyRing(2, Groebner.DegRevLex(), apply_prime)
+    monoms = [[[1, 0], [0, 1], [0, 0]], [[1, 1], [0, 1]]]
+    @test Groebner.groebner_apply!(trace, ring, monoms, [[1, 1, 1], [1, 1]]) ==
+          (true, [[1, 1, 1], [1, 0]])
+    @test Groebner.groebner_apply!(trace, input) == (true, learned)
+end
+
 @testset "recover from a changed final output support" begin
     _, (x, y, z, w) = polynomial_ring(
         AbstractAlgebra.GF(268435459),

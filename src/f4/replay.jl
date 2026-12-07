@@ -209,8 +209,22 @@ function _replay_iteration!(step::ReplayStep, trace, iteration, basis, matrix, p
     basis_resize_if_needed!(basis, matrix.npivots)
     @inbounds for i in 1:(matrix.npivots)
         row = matrix.lower_rows[i]
-        _replay_support_matches(row, step.output, i) || return false
-        basis.coeffs[basis.n_processed + i] = matrix.some_coeffs[matrix.lower_to_coeffs[row[1]]]
+        coeffs = matrix.some_coeffs[matrix.lower_to_coeffs[row[1]]]
+        if length(row) == step.output.lengths[i]
+            _replay_support_matches(row, step.output, i) || return false
+        else
+            0 < length(row) < step.output.lengths[i] || return false
+            learned = Vector{ColumnLabel}(undef, step.output.lengths[i])
+            _replay_decode_row(step.output, i) do j, col
+                learned[j] = col
+                true
+            end
+            coeffs = _pad_subset_coeffs(coeffs, length(learned)) do a, b
+                row[a] == learned[b]
+            end
+            isnothing(coeffs) && return false
+        end
+        basis.coeffs[basis.n_processed + i] = coeffs
     end
     basis.n_filled += matrix.npivots
     true
@@ -302,8 +316,9 @@ function _replay_autoreduce!(trace, basis::Basis{C}, matrix, ht, symbol_ht, arit
                 end
             end
             expected = trace.gb_basis.monoms[i]
-            _final_support_matches(sup, expected, ht, symbol_ht, matrix) || return false
-            basis.coeffs[outputs[i]] = C.(vals)
+            aligned = _align_final_coeffs(sup, C.(vals), expected, ht, symbol_ht, matrix)
+            isnothing(aligned) && return false
+            basis.coeffs[outputs[i]] = aligned
         end
         c = cmin
         while true
