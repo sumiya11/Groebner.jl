@@ -51,6 +51,7 @@ end
 
     isolated_testset("groebner.jl")
     isolated_testset("learn_and_apply.jl")
+    isolated_testset("replay.jl")
     isolated_testset("isgroebner.jl")
     isolated_testset("normalform.jl")
     isolated_testset("auxiliary.jl")

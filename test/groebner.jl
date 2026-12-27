@@ -429,6 +429,13 @@ end
 
     P = prod(BigInt, prevprimes(Int64(2)^31, 100))
     @test groebner([x^2 + P * x + 1]) == [x^2 + P * x + 1]
+    @test groebner([x + P], modular=:learn_and_apply) == [x + P]
+
+    # These generators coincide at the first learn prime, 2^31 - 1.
+    fs = [x + y, x + big(2)^31 * y]
+    for (composite, tasks) in ((1, 1), (4, 2))
+        @test groebner(fs, modular=:learn_and_apply, _composite=composite, tasks=tasks) == [y, x]
+    end
 
     @test isgroebner(groebner(Groebner.Examples.cyclicn(7)))
 end

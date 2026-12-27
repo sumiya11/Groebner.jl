@@ -1,5 +1,20 @@
 using Test, Random, AbstractAlgebra, Primes, Groebner
 
+@testset "final autoreduction with auxiliary pivots" begin
+    _, vars = polynomial_ring(GF(268435399), ["x$i" for i in 1:12], internal_ordering=:degrevlex)
+    y, z, w = vars[10:12]
+    rows = [x^2 + x * y + x * z + x * w for x in vars[1:9]]
+    for i in 1:8
+        rows[i] += vars[i + 1]^2 # depend on the next output pivot, including across blocks
+    end
+    input = [rows; y + z + 2w]
+    trace, gb = Groebner.groebner_learn(input)
+    @test Groebner.groebner_apply!(trace, input) == (true, gb)
+    # Cancelling x*y now leaves x*z instead of x*w in each output.
+    @test !first(Groebner.groebner_apply!(trace, [rows; y + 2z + w]))
+    @test Groebner.groebner_apply!(trace, input) == (true, gb)
+end
+
 @testset "learn & apply, same field" begin
     K = AbstractAlgebra.GF(Int64(2)^31 - 1)
     R, (x, y) = polynomial_ring(K, ["x", "y"]; internal_ordering=:degrevlex)
@@ -526,11 +541,10 @@ end
     @test flag && gb_2 == gb_1
 
     # Cancellation of a trailing term:
-    # s-poly of x + y + 1 and x*y + y is y^2
-    # TODO: produce a warning here
+    # s-poly of x + y + 1 and x*y + y is y^2, the basis keeps its leading terms
     system_2 = [x + y + 1, x * y + y]
     flag, gb_2 = Groebner.groebner_apply!(trace, system_2)
-    @test !flag
+    @test flag && gb_2 == Groebner.groebner(system_2)
 
     # Input is a Groebner basis already:
     N = 3
