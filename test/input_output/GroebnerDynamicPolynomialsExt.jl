@@ -145,3 +145,31 @@ using DynamicPolynomials, Test, Groebner
     F = [2x^2 * y + 3x, 4x * y^2 + 5y^3]
     @test_throws DomainError Groebner.groebner(F)
 end
+
+@testset "DynamicPolynomials normalform with different variables" begin
+    @polyvar x[1:3]
+    gb = groebner([x[1]^2 + x[2]^2 - 1])
+    # #185: variables appearing only in the polynomial being reduced.
+    @test normalform(gb, x[1] * x[2] * x[3]) == x[1] * x[2] * x[3]
+    @test normalform(gb, x[1]^2 * x[3]) == (1 - x[2]^2) * x[3]
+    @test normalform(gb, x[3]) == x[3]
+    # Same number of variables does not imply the same variable identities.
+    @test normalform([x[1]], x[2]) == x[2]
+    @test normalform([x[2]], x[1]) == x[1]
+    @test normalform(gb, [x[1]^2, x[3], zero(x[1]), one(x[1])]) ==
+          [1 - x[2]^2, x[3], zero(x[1]), one(x[1])]
+    @test normalform(gb, x[1]^2 * x[3], ordering=Groebner.Lex(x[1], x[2], x[3])) ==
+          (1 - x[2]^2) * x[3]
+    @test normalform(gb, x[2]^2 * x[3], ordering=Groebner.Lex(x[3], x[2], x[1])) ==
+          (1 - x[1]^2) * x[3]
+    @test normalform([x[1]], big(2)^100 * x[2]) == big(2)^100 * x[2]
+    @test normalform([zero(x[1])], x[2]) == x[2]
+    @test iszero(normalform([one(x[1])], x[2]))
+    @test normalform(gb, one(x[3])) == one(x[3])
+    @test normalform(gb, x[1]^2 * x[3], monoms=:packed) == (1 - x[2]^2) * x[3]
+    @polyvar w
+    @test normalform(gb, x[1]^2 * x[3], ordering=Groebner.Lex(x[1], x[2], x[3], w)) ==
+          (1 - x[2]^2) * x[3]
+    @test_throws DomainError normalform(typeof(x[1])[], x[1])
+    @test_throws DomainError normalform([x[1]], typeof(x[1])[])
+end

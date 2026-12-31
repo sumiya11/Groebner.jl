@@ -15,12 +15,14 @@ end
 
 function Groebner.io_convert_polynomials_to_ir(
     polynomials::Vector{<:AbstractPolynomialLike{T}},
-    options::Groebner.KeywordArguments
+    options::Groebner.KeywordArguments,
+    vars=nothing
 ) where {T}
     isempty(polynomials) && throw(DomainError("Empty input."))
-    ring = io_extract_ring(polynomials)
+    vars = isnothing(vars) ? MultivariatePolynomials.variables(polynomials) : vars
+    ring = io_extract_ring(polynomials, vars)
     coeffs = io_extract_coeffs(ring, polynomials)
-    reversed_order, var_to_index, monoms = io_extract_monoms(ring, polynomials)
+    reversed_order, var_to_index, monoms = io_extract_monoms(ring, polynomials, vars)
     if reversed_order
         for i in 1:length(monoms)
             reverse!(monoms[i])
@@ -44,6 +46,31 @@ function Groebner.io_convert_ir_to_polynomials(
     options
 ) where {M <: Groebner.Monom, C <: Groebner.Coeff, T}
     _io_convert_to_output(ring, polynomials, monoms, coeffs, options)
+end
+
+# DynamicPolynomials tracks only the variables present in each input. Normal
+# forms must use a common variable map for the basis and the reduced polynomials.
+function Groebner.normalform0(
+    polynomials::Vector{<:AbstractPolynomialLike},
+    to_be_reduced::Vector{<:AbstractPolynomialLike},
+    options::Groebner.KeywordArguments
+)
+    (isempty(polynomials) || isempty(to_be_reduced)) && throw(DomainError("Empty input."))
+    vars = sort!(
+        union(
+            MultivariatePolynomials.variables(polynomials),
+            MultivariatePolynomials.variables(to_be_reduced)
+        );
+        rev=true
+    )
+    _options = deepcopy(options)
+    ring, monoms, coeffs, options =
+        Groebner.io_convert_polynomials_to_ir(polynomials, options, vars)
+    ring_tbr, monoms_tbr, coeffs_tbr, _ =
+        Groebner.io_convert_polynomials_to_ir(to_be_reduced, _options, vars)
+    monoms_reduced, coeffs_reduced =
+        Groebner._normalform1(ring, monoms, coeffs, ring_tbr, monoms_tbr, coeffs_tbr, options)
+    _io_convert_to_output(ring, polynomials, monoms_reduced, coeffs_reduced, options, vars)
 end
 
 function dp_ordering_sym2typed(ord::Symbol)
@@ -81,8 +108,8 @@ function dp_ord_to_symbol(ord)
     end
 end
 
-function io_extract_ring(orig_polys::Vector{<:AbstractPolynomialLike{T}}) where {T}
-    nv = MultivariatePolynomials.nvariables(orig_polys)
+function io_extract_ring(orig_polys::Vector{<:AbstractPolynomialLike{T}}, vars) where {T}
+    nv = length(vars)
     ord = dp_ord_to_symbol(MultivariatePolynomials.ordering(orig_polys[1]))
     ord_typed = dp_ordering_sym2typed(ord)
     Groebner.PolyRing(nv, ord_typed, UInt(0))
@@ -112,12 +139,12 @@ multivariate_length(p::AbstractPolynomialLike) = MultivariatePolynomials.nterms(
 
 function io_extract_monoms(
     ring::Groebner.PolyRing,
-    orig_polys::Vector{T}
+    orig_polys::Vector{T},
+    vars
 ) where {T <: AbstractPolynomialLike{U}} where {U}
     reversed_order = false
     npolys = length(orig_polys)
     exps = Vector{Vector{Vector{Int}}}(undef, npolys)
-    vars = MultivariatePolynomials.variables(orig_polys)
     @assert issorted(vars, rev=true)
 
     var2idx = Dict(vars[i] => i for i in 1:length(vars))
@@ -142,9 +169,9 @@ function _io_convert_to_output(
     origpolys::Vector{P},
     gbexps::Vector{Vector{M}},
     gbcoeffs::Vector{Vector{I}},
-    params
+    params,
+    origvars=MultivariatePolynomials.variables(origpolys)
 ) where {M <: Groebner.Monom, P <: AbstractPolynomialLike{J}, I <: Groebner.Coeff} where {J}
-    origvars = MultivariatePolynomials.variables(origpolys)
     exported = Vector{Any}(undef, length(gbexps))
     tmp = Vector{Int}(undef, length(origvars))
     for i in 1:length(gbexps)
